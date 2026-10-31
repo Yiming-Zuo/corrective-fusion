@@ -46,6 +46,57 @@ def test_default_jobs_preserve_pairing_and_untriggered_aspirin_reserve(capsys):
         assert len({(row['init_seed'],row['data_seed']) for row in paired})==1
 
 
+@pytest.mark.parametrize('molecule', ['ethanol', 'aspirin', '3bpa'])
+@pytest.mark.parametrize('boundary', ['negative', 'negative_count', 'upper'])
+def test_train_rejects_invalid_job_index_before_training(molecule,boundary,monkeypatch,capsys):
+    import corrective_fusion.mechanism.training as training
+
+    config = str(PROJECT / f'configs/{molecule}.json')
+    cli.main(['training-jobs', config])
+    count = json.loads(capsys.readouterr().out)['count']
+    index = {'negative': -1, 'negative_count': -count, 'upper': count}[boundary]
+    calls = []
+    monkeypatch.setattr(training, 'train', lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(['train-mechanism', config, '--job-index', str(index)])
+
+    result = json.loads(capsys.readouterr().out)
+    assert error.value.code == 1
+    assert result['status'] == 'failed' and result['error'] == 'ValueError'
+    assert '--job-index' in result['message']
+    assert f'0 至 {count - 1}' in result['message']
+    assert str(index) in result['message']
+    assert calls == []
+
+
+@pytest.mark.parametrize('molecule', ['ethanol', 'aspirin', '3bpa'])
+@pytest.mark.parametrize('selection', ['first', 'last', 'all'])
+def test_train_preserves_valid_job_selection(molecule,selection,monkeypatch,capsys):
+    import corrective_fusion.mechanism.training as training
+
+    config = str(PROJECT / f'configs/{molecule}.json')
+    cli.main(['training-jobs', config])
+    jobs = json.loads(capsys.readouterr().out)['jobs']
+    if selection == 'all':
+        arguments, expected = ['--all'], jobs
+    else:
+        index = 0 if selection == 'first' else len(jobs) - 1
+        arguments, expected = ['--job-index', str(index)], [jobs[index]]
+    calls = []
+    fields = ('molecule', 'role', 'replica', 'width')
+
+    def train(settings,path,*,resume):
+        calls.append({key: settings[key] for key in fields})
+        return {'status': 'selected'}
+
+    monkeypatch.setattr(training, 'train', train)
+    cli.main(['train-mechanism', config, *arguments])
+
+    assert calls == [{key: job[key] for key in fields} for job in expected]
+    assert json.loads(capsys.readouterr().out) == [{'status': 'selected'}] * len(expected)
+
+
 def test_confirm_uses_one_test_event_for_two_frozen_branches(tmp_path,monkeypatch,capsys):
     import corrective_fusion.mechanism as mechanism
     root=tmp_path/'joint';root.mkdir();(root/'fit-pivot.json').write_text('{}')

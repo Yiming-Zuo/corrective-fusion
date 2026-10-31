@@ -67,7 +67,7 @@ python train.py configs/aspirin.json --job-index 0
 python train.py configs/aspirin.json --job-index 0 --resume
 ```
 
-Use `--all` for the full job list. Reference, fit and test roles use independent random streams; widths within a replica share paired streams. Training uses a 3,000-epoch limit, with `--extend` allowing up to 6,000 when the stopping rule has not been met.
+Task indices start at 0; negative and out-of-range values are rejected before training starts. Use `--all` for the full job list. Reference, fit and test roles use independent random streams; widths within a replica share paired streams. Training uses a 3,000-epoch limit, with `--extend` allowing up to 6,000 when the stopping rule has not been met.
 
 After the required replicas have matured:
 

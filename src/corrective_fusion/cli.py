@@ -289,6 +289,8 @@ def main(argv=None):
             else:
                 root = resolve_path(config, config["training_dir"])
                 if args.command == "train-mechanism":
+                    if not args.all and not 0 <= args.job_index < len(jobs):
+                        raise ValueError(f"--job-index 必须在 0 至 {len(jobs) - 1} 之间，收到 {args.job_index}")
                     selected = jobs if args.all else [jobs[args.job_index]]
                     result = []
                     for job in selected:
