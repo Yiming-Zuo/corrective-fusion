@@ -4,10 +4,62 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from corrective_fusion.config import load_config, load_preset, validate_physical_config
+from corrective_fusion.config import load_config, load_preset, preflight, resolve_path, validate_physical_config
 from corrective_fusion.mechanism.config import validate_mechanism_config
 from corrective_fusion.mechanism.data import _save_dataset, training_jobs
 from corrective_fusion.mechanism.workflow import validate_label_identity
+
+
+@pytest.mark.parametrize('expression', ['${CF_TEST_DATA_ROOT}', '$CF_TEST_DATA_ROOT', '${CF_TEST_DATA_ROOT}/nested'])
+def test_config_root_expansion_finds_existing_data(tmp_path, monkeypatch, expression):
+    config_dir = tmp_path / 'configs'
+    config_dir.mkdir()
+    base = tmp_path / 'shared data'
+    destination = base / 'nested' if expression.endswith('/nested') else base
+    destination.mkdir(parents=True)
+    raw = destination / 'input.npz'
+    raw.write_bytes(b'input-location fixture')
+    monkeypatch.setenv('CF_TEST_DATA_ROOT', str(base))
+    monkeypatch.chdir(tmp_path)
+    path = config_dir / 'aspirin.json'
+    path.write_text(json.dumps({'preset': 'aspirin', 'root': expression, 'data': {'rmd17': 'input.npz'}}))
+
+    config = load_config(path)
+
+    assert Path(config['project_root']) == destination.resolve()
+    assert resolve_path(config, config['data']['rmd17']) == raw.resolve()
+    assert preflight(config)['status'] == 'ready'
+
+
+@pytest.mark.parametrize('root', ['.', '..', '../shared data'])
+def test_relative_config_root_stays_relative_to_config_file(tmp_path, monkeypatch, root):
+    config_dir = tmp_path / 'configs'
+    config_dir.mkdir()
+    path = config_dir / 'config.json'
+    path.write_text(json.dumps({'root': root}))
+    monkeypatch.chdir(tmp_path)
+    assert Path(load_config(path)['project_root']) == (config_dir / root).resolve()
+
+
+def test_config_root_rejects_undefined_environment_variable(tmp_path, monkeypatch):
+    monkeypatch.delenv('CF_UNSET_TEST_ROOT', raising=False)
+    path = tmp_path / 'config.json'
+    path.write_text(json.dumps({'root': '${CF_UNSET_TEST_ROOT}'}))
+    with pytest.raises(ValueError, match='缺少运行输入环境变量.*CF_UNSET_TEST_ROOT'):
+        load_config(path)
+
+
+def test_config_root_expands_home_directory(tmp_path):
+    path = tmp_path / 'config.json'
+    path.write_text(json.dumps({'root': '~/cf-data'}))
+    assert Path(load_config(path)['project_root']) == (Path.home() / 'cf-data').resolve()
+
+
+def test_config_root_rejects_null(tmp_path):
+    path = tmp_path / 'config.json'
+    path.write_text(json.dumps({'root': None}))
+    with pytest.raises(ValueError, match='root.*路径字符串'):
+        load_config(path)
 
 
 def test_physical_seed_is_applied_to_independent_components(tmp_path):

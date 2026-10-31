@@ -38,7 +38,10 @@ def load_config(path):
         for section in ("flow", "fab"):
             if "seed" not in overrides.get(section, {}):
                 config[section]["seed"] = config["seed"]
-    config["project_root"] = str((path.parent / config.get("root", "..")).resolve())
+    root = config.get("root", "..")
+    if not isinstance(root, str):
+        raise ValueError("配置 root 必须是路径字符串")
+    config["project_root"] = str(resolve_path({"project_root": path.parent}, root))
     config["config_file"] = str(path)
     return config
 

@@ -48,6 +48,8 @@ Raw data, checkpoints and generated outputs are excluded from version control. A
 
 Task files in `configs/` expose data paths, model paths, device and seed. Algorithm defaults are bundled in `src/corrective_fusion/defaults/`; nested settings can be overridden in a task file.
 
+The `root` directory supports `~`, `$VARIABLE` and `${VARIABLE}` expansion. Relative roots are resolved from the configuration file's directory; input paths are then resolved from that root. Undefined environment variables produce an explicit error.
+
 The default seed is `1024`. Changing it creates a new split or run. Resume with the same data and configuration. Inference calibration constants are separate from the run seed.
 
 ```bash
