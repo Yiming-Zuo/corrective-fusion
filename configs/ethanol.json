@@ -1,0 +1,10 @@
+{
+  "preset": "ethanol",
+  "seed": 1024,
+  "data": {
+    "rmd17": "data/raw/rmd17_ethanol.npz"
+  },
+  "train": {
+    "device": "cuda"
+  }
+}

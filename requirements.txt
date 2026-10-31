@@ -1,0 +1,13 @@
+numpy==1.26.4
+scipy>=1.13,<2
+torch==2.5.1
+normflows==1.7.3
+mpmath>=1.3,<2
+mace-torch==0.3.13
+e3nn==0.4.4
+ase==3.29.0
+matscipy==1.1.1
+torch-ema>=0.3,<0.4
+rdkit==2026.3.6
+aimnet @ git+https://github.com/isayevlab/aimnetcentral.git@c2264348496579ad827c9c3700b34c3d4ade8370
+-e .

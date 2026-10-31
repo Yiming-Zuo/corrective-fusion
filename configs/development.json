@@ -1,0 +1,30 @@
+{
+  "preset": "development",
+  "seed": 1024,
+  "device": "cpu",
+  "sources": {
+    "off23-large": {
+      "path": "checkpoints/mace-off23-large.model"
+    },
+    "off23-medium": {
+      "path": "checkpoints/mace-off23-medium.model"
+    },
+    "off24-medium": {
+      "path": "checkpoints/mace-off24-medium.model"
+    },
+    "aimnet2-mean": {
+      "paths": [
+        "checkpoints/aimnet2_wb97m-d3_0.jpt",
+        "checkpoints/aimnet2_wb97m-d3_1.jpt",
+        "checkpoints/aimnet2_wb97m-d3_2.jpt",
+        "checkpoints/aimnet2_wb97m-d3_3.jpt"
+      ]
+    }
+  },
+  "hf": {
+    "python": "${PSI4_PYTHON}"
+  },
+  "xtb": {
+    "executable": "${XTB_EXECUTABLE}"
+  }
+}

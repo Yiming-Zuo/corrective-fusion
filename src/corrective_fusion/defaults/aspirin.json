@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "mode": "paper",
+  "molecule": "aspirin",
+  "data_dir": "data/prepared/aspirin",
+  "training_dir": "outputs/mechanism/aspirin/training",
+  "data": {
+    "rmd17": "data/raw/rmd17_aspirin.npz"
+  },
+  "widths": [
+    32,
+    48,
+    64,
+    96,
+    128
+  ],
+  "parameter_counts": [
+    93520,
+    158448,
+    241296,
+    460752,
+    751888
+  ],
+  "fit_replicas": 12,
+  "reference_replicas": 4,
+  "test_replicas": 32,
+  "test_widths": [
+    32,
+    96,
+    128
+  ],
+  "deployment_averages": [
+    1,
+    4
+  ],
+  "main_pool": 8192,
+  "external_pool": 8192,
+  "calibration_size": 256,
+  "train": {
+    "dtype": "float64",
+    "device": "cuda",
+    "epochs": 3000,
+    "extend_epochs": 6000,
+    "num_threads": 2
+  },
+  "conditions": {
+    "noise_dimension": 512,
+    "radial_squared_range": [
+      0.96,
+      1.04
+    ],
+    "common_error_coefficient": 0.005,
+    "perpendicular_error_squared_factor": 0.002475
+  },
+  "spectral": {
+    "nu": [
+      0.1,
+      1.9
+    ],
+    "gamma": [
+      0.1,
+      4
+    ],
+    "starts_nu": [
+      0.3,
+      0.9,
+      1.5
+    ],
+    "starts_gamma": [
+      0.3,
+      1,
+      2.5
+    ],
+    "max_nfev": 1000,
+    "tolerance": 1e-11
+  },
+  "inference": {
+    "fit_pivot_replicates": 19999,
+    "fit_pivot_order": 19945,
+    "fit_pivot_seed": 134284765384454996623647699060144758791,
+    "test_pivot_threshold": 4.542692798967,
+    "test_pivot_seed": 269515903594579420014367678006218222418,
+    "max_boxes": 1048576,
+    "max_memory_bytes": 8589934592,
+    "max_core_hours": 48,
+    "fraction_tolerance": 0.0005,
+    "regret_tolerance": 0.0002,
+    "gain_tolerance": 0.0001,
+    "width_inflation": 0.002
+  },
+  "conditional_aspirin": false,
+  "root_seed": 1024
+}

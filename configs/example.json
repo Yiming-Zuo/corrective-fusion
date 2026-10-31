@@ -1,0 +1,5 @@
+{
+  "preset": "example",
+  "seed": 1024,
+  "device": "cpu"
+}

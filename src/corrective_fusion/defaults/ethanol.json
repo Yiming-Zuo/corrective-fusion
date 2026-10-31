@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "mode": "development",
+  "molecule": "ethanol",
+  "data_dir": "data/prepared/ethanol",
+  "training_dir": "outputs/mechanism/ethanol/training",
+  "data": {
+    "rmd17": "data/raw/rmd17_ethanol.npz"
+  },
+  "widths": [
+    32,
+    48,
+    64,
+    96,
+    128
+  ],
+  "train": {
+    "dtype": "float64",
+    "device": "cuda",
+    "epochs": 3000,
+    "num_threads": 2
+  },
+  "root_seed": 1024
+}

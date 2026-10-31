@@ -1,0 +1,10 @@
+{
+  "preset": "aspirin",
+  "seed": 1024,
+  "data": {
+    "rmd17": "data/raw/rmd17_aspirin.npz"
+  },
+  "train": {
+    "device": "cuda"
+  }
+}

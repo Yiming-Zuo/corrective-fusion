@@ -1,0 +1,210 @@
+{
+  "schema": 1,
+  "mode": "paper",
+  "seed": 1024,
+  "temperature_kelvin": 300,
+  "rt_kcal_mol": 0.59616,
+  "molecules": [
+    {
+      "id": "F1",
+      "domain": "data/prepared/F1/domain.json",
+      "flow": "outputs/flows/F1/flow.pt",
+      "flow_report": "outputs/flows/F1/report.json",
+      "label": "1,2-BDO"
+    },
+    {
+      "id": "F2",
+      "domain": "data/prepared/F2/domain.json",
+      "flow": "outputs/flows/F2/flow.pt",
+      "flow_report": "outputs/flows/F2/report.json",
+      "label": "MMEA"
+    },
+    {
+      "id": "F3",
+      "domain": "data/prepared/F3/domain.json",
+      "flow": "outputs/flows/F3/flow.pt",
+      "flow_report": "outputs/flows/F3/report.json",
+      "label": "MMP"
+    },
+    {
+      "id": "F4",
+      "domain": "data/prepared/F4/domain.json",
+      "flow": "outputs/flows/F4/flow.pt",
+      "flow_report": "outputs/flows/F4/report.json",
+      "label": "DEG"
+    }
+  ],
+  "development_molecule": "D0",
+  "sources": {
+    "off23-large": {
+      "release": "MACE-OFF23",
+      "size": "large",
+      "path": "checkpoints/mace-off23-large.model"
+    },
+    "off23-medium": {
+      "release": "MACE-OFF23",
+      "size": "medium",
+      "path": "checkpoints/mace-off23-medium.model"
+    },
+    "off24-medium": {
+      "release": "MACE-OFF24",
+      "size": "medium",
+      "path": "checkpoints/mace-off24-medium.model"
+    },
+    "aimnet2-mean": {
+      "release": "original-wb97m-d3",
+      "paths": [
+        "checkpoints/aimnet2_wb97m-d3_0.jpt",
+        "checkpoints/aimnet2_wb97m-d3_1.jpt",
+        "checkpoints/aimnet2_wb97m-d3_2.jpt",
+        "checkpoints/aimnet2_wb97m-d3_3.jpt"
+      ]
+    }
+  },
+  "hf": {
+    "python": "${PSI4_PYTHON}",
+    "workers": 6,
+    "threads": 4,
+    "memory_gib": 8,
+    "timeout_seconds": 7200,
+    "version": "1.10.2",
+    "tight": false
+  },
+  "xtb": {
+    "executable": "${XTB_EXECUTABLE}",
+    "threads": 1
+  },
+  "flow": {
+    "layers": 12,
+    "bins": 8,
+    "hidden": 256,
+    "blocks": 1,
+    "tail_bound": 3.0,
+    "seed": 1024
+  },
+  "fab": {
+    "batch_size": 1024,
+    "iterations": 50000,
+    "learning_rate": 0.0005,
+    "warmup": 1000,
+    "intermediate_distributions": 8,
+    "leapfrog_steps": 4,
+    "alpha": 2.0,
+    "replay_updates": 8,
+    "buffer_min_batches": 64,
+    "buffer_max_batches": 512,
+    "seed": 1024
+  },
+  "physical": {
+    "groups": 5,
+    "production_batches": 4,
+    "calibration": 256,
+    "validation": 512,
+    "production": 512,
+    "dictionary_points": 4096,
+    "rbf_centers": 128,
+    "bank_prefixes": [
+      262144,
+      524288,
+      1048576,
+      2097152,
+      4194304
+    ],
+    "source_order": [
+      "off23_large",
+      "off23_medium",
+      "aimnet2_mean",
+      "off24_medium"
+    ],
+    "temperature_versions": [
+      0.8,
+      1.0,
+      1.2
+    ],
+    "bandwidth_multipliers": [
+      0.5,
+      1.0,
+      2.0
+    ],
+    "penalties": [
+      0.1,
+      1,
+      10
+    ],
+    "quota_numerators": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "folds": 4,
+    "newton_steps": 12,
+    "backtracking_trials": 8,
+    "l1_radius": 2,
+    "minimum_gain": 0.05,
+    "n_star_menu": [
+      128,
+      192,
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048,
+      3072,
+      4096
+    ],
+    "reference_hf": 512,
+    "reference_pilot": 256,
+    "reference_cheap": 262144,
+    "reference_mode": "nested_control_variate",
+    "reference_control": "gfn2-xtb",
+    "interval_branch": "general",
+    "constant_point_tolerance": 0.002,
+    "range_certificate": null,
+    "runtime_certificate": null,
+    "inference": {
+      "constant_delta": 0.002777777777777778,
+      "reference_delta": 0.002777777777777778,
+      "final_delta": 0.002777777777777778,
+      "display_constant_delta": 0.005,
+      "display_hf_delta": 0.045
+    },
+    "precision": {
+      "population_mse": 0.0004,
+      "mean_absolute_free_energy_bias": 0.05,
+      "expected_halfwidth_per_molecule": 0.15
+    },
+    "cost_test_points": [
+      128,
+      192,
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048
+    ],
+    "ablation_variants": [
+      "difference_zero",
+      "same_family",
+      "cross_family",
+      "energy",
+      "equal_energy",
+      "stacking"
+    ],
+    "energy_measure": "hf_target"
+  },
+  "device": "cpu",
+  "threads": 4,
+  "limits": {
+    "max_rejection_proposals": null,
+    "max_geometry_box_bisections": 52,
+    "geometry_probe_proposals": 1000000
+  }
+}

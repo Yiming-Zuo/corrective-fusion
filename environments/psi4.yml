@@ -1,0 +1,6 @@
+name: corrective-fusion-qm
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - psi4=1.10.2

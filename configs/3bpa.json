@@ -1,0 +1,11 @@
+{
+  "preset": "3bpa",
+  "seed": 1024,
+  "data": {
+    "train": "data/raw/3bpa/train_300K.xyz",
+    "test": "data/raw/3bpa/test_300K.xyz"
+  },
+  "train": {
+    "device": "cuda"
+  }
+}

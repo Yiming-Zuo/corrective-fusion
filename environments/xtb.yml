@@ -1,0 +1,5 @@
+name: corrective-fusion-xtb
+channels:
+  - conda-forge
+dependencies:
+  - xtb=6.7.1

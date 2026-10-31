@@ -1,0 +1,8 @@
+name: corrective-fusion
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - -e .[mace,prepare,aimnet]

@@ -1,0 +1,159 @@
+{
+  "schema": 1,
+  "mode": "controlled_engineering_fixture",
+  "seed": 1024,
+  "temperature_kelvin": 300,
+  "rt_kcal_mol": 0.59616,
+  "molecules": [
+    {
+      "id": "analytic"
+    }
+  ],
+  "development_molecule": "D0",
+  "sources": {},
+  "hf": {
+    "python": "${PSI4_PYTHON}",
+    "workers": 1,
+    "threads": 4,
+    "memory_gib": 8,
+    "timeout_seconds": 7200,
+    "version": "1.10.2",
+    "tight": false
+  },
+  "xtb": {
+    "executable": "${XTB_EXECUTABLE}",
+    "threads": 1
+  },
+  "flow": {
+    "layers": 12,
+    "bins": 8,
+    "hidden": 256,
+    "blocks": 1,
+    "tail_bound": 3.0,
+    "seed": 1024
+  },
+  "fab": {
+    "batch_size": 8,
+    "iterations": 1,
+    "learning_rate": 0.0005,
+    "warmup": 8,
+    "intermediate_distributions": 8,
+    "leapfrog_steps": 4,
+    "alpha": 2.0,
+    "replay_updates": 8,
+    "buffer_min_batches": 8,
+    "buffer_max_batches": 16,
+    "seed": 1024
+  },
+  "physical": {
+    "groups": 1,
+    "production_batches": 1,
+    "calibration": 64,
+    "validation": 64,
+    "production": 512,
+    "dictionary_points": 256,
+    "rbf_centers": 128,
+    "bank_prefixes": [
+      1024,
+      2048,
+      4096,
+      8192,
+      16384
+    ],
+    "source_order": [
+      "off23_large",
+      "off23_medium",
+      "aimnet2_mean",
+      "off24_medium"
+    ],
+    "temperature_versions": [
+      0.8,
+      1.0,
+      1.2
+    ],
+    "bandwidth_multipliers": [
+      0.5,
+      1.0,
+      2.0
+    ],
+    "penalties": [
+      0.1,
+      1,
+      10
+    ],
+    "quota_numerators": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "folds": 4,
+    "newton_steps": 12,
+    "backtracking_trials": 8,
+    "l1_radius": 2,
+    "minimum_gain": 0.05,
+    "n_star_menu": [
+      128,
+      192,
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048,
+      3072,
+      4096
+    ],
+    "reference_hf": 64,
+    "reference_pilot": 16,
+    "reference_cheap": 256,
+    "reference_mode": "nested_control_variate",
+    "reference_control": "gfn2-xtb",
+    "interval_branch": "general",
+    "constant_point_tolerance": 0.002,
+    "range_certificate": null,
+    "runtime_certificate": null,
+    "inference": {
+      "constant_delta": 0.002777777777777778,
+      "reference_delta": 0.002777777777777778,
+      "final_delta": 0.002777777777777778,
+      "display_constant_delta": 0.005,
+      "display_hf_delta": 0.045
+    },
+    "precision": {
+      "population_mse": 0.0004,
+      "mean_absolute_free_energy_bias": 0.05,
+      "expected_halfwidth_per_molecule": 0.15
+    },
+    "cost_test_points": [
+      128,
+      192,
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048
+    ],
+    "ablation_variants": [
+      "difference_zero",
+      "same_family",
+      "cross_family",
+      "energy",
+      "equal_energy",
+      "stacking"
+    ],
+    "energy_measure": "hf_target"
+  },
+  "device": "cpu",
+  "threads": 1,
+  "limits": {
+    "max_rejection_proposals": 100000,
+    "max_geometry_box_bisections": 52
+  }
+}
