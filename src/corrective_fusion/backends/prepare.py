@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -137,10 +138,11 @@ def optimize_xtb(input_dir, executable, threads=4, timeout_seconds=3600):
         start = time.perf_counter()
         record = {"name": name, "status": "failed", "threads": threads, "energy_hartree": None}
         try:
-            with (folder / "xtb.log").open("w") as log:
-                proc = subprocess.run(command, cwd=folder, env=env, stdout=log, stderr=subprocess.STDOUT,
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stream:
+                proc = subprocess.run(command, cwd=folder, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                       timeout=timeout_seconds, check=False)
-            log = (folder / "xtb.log").read_text(errors="replace")
+                stream.seek(0)
+                log = stream.read()
             energies = re.findall(r"TOTAL ENERGY\s+(-?\d+\.\d+)", log)
             if proc.returncode != 0 or not energies or "GEOMETRY OPTIMIZATION CONVERGED" not in log or (folder / "NOT_CONVERGED").exists():
                 raise RuntimeError("xTB 未收敛，不删除失败构象")

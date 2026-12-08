@@ -117,9 +117,9 @@ def test_actual_mace_two_epoch_resume_and_prediction(tmp_path):
     assert a["losses"] == b["losses"]
     for name in a["model"]:
         torch.testing.assert_close(a["model"][name], b["model"][name], rtol=0, atol=0)
-    log_before = (split_dir / "epochs.jsonl").read_text()
     assert train(cfg, split_dir, resume=True) == resumed
-    assert (split_dir / "epochs.jsonl").read_text() == log_before
+    assert not (split_dir / "epochs.jsonl").exists()
+    assert not (split_dir / "logs").exists() and not (split_dir / "metrics").exists()
     attempts = [json.loads(line) for line in (split_dir / "attempts.jsonl").read_text().splitlines()]
     assert len(attempts) == 2
     assert all(attempt["process_seconds"] > 0 for attempt in attempts)
@@ -129,7 +129,7 @@ def test_actual_mace_two_epoch_resume_and_prediction(tmp_path):
     recovered = train(cfg, split_dir, resume=True)
     assert recovered["epochs"] == 2 and recovered["best_epoch"] == resumed["best_epoch"]
     assert recovered["progress_recovered_from_checkpoint"]
-    assert (split_dir / "epochs.jsonl").read_text() == log_before
+    assert not (split_dir / "epochs.jsonl").exists()
     with pytest.raises(ValueError, match="非收敛"):
         predict(split_dir)
     predict(split_dir, allow_smoke=True)

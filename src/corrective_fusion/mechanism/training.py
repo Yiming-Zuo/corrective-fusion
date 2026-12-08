@@ -9,7 +9,6 @@ import random
 import resource
 import sys
 import time
-import traceback
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +67,16 @@ def versions():
         if actual[name].split("+")[0] != version:
             raise RuntimeError(f"{name}: 需要 {version}，实际 {actual[name]}")
     return {**actual, "python": sys.version.split()[0], "cuda": torch_module.version.cuda}
+
+
+class TrainingMetrics:
+    path = os.devnull
+
+    def __init__(self, **kwargs):
+        pass
+
+    def log(self, metrics):
+        pass
 
 
 class EpochLogger:
@@ -228,8 +237,6 @@ def train_loop(run_dir, settings, resume, mode, epoch_cap, export_only=False, **
         }
         state["progress"] = progress
         save_torch(checkpoint_path, state)
-        with (run_dir / "epochs.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(progress, allow_nan=False) + "\n")
         write_json(run_dir / "progress.json", progress)
         logging.info("[OK] epoch=%d status=%s lr=%.7g step=%.5fs", epoch + 1, status, epoch_lr, train_seconds / len(loader))
         if status != "running":
@@ -289,7 +296,7 @@ def train(config: dict, run_dir, resume=False):
         raise FileExistsError("运行目录非空；恢复须显式 resume=True")
     run_dir.mkdir(parents=True, exist_ok=True)
     name = f"{mode}-{molecule}-{role}{replica:02d}-c{width}-{dtype}"
-    for directory in ("models", "logs", "metrics", "checkpoints"):
+    for directory in ("models", "checkpoints"):
         (run_dir / directory).mkdir(exist_ok=True)
     request = dict(molecule=molecule, width=width, role=role, replica=replica, root_seed=root_seed,
                    init_seed=init_seed, data_seed=data_seed, dtype=dtype, device=device,
@@ -339,7 +346,6 @@ def train(config: dict, run_dir, resume=False):
                    lr_factor=settings["lr_factor"], scheduler_patience=settings["scheduler_patience"],
                    clip_grad=settings["clip_grad"], batch_size=5, valid_batch_size=5, num_workers=0,
                    max_num_epochs=cap, eval_interval=1, error_table="TotalRMSE", plot="False", enable_cueq="False",
-                   log_dir=str(run_dir / "logs"), results_dir=str(run_dir / "metrics"),
                    checkpoints_dir=str(run_dir / "checkpoints"), model_dir=str(run_dir / "models"))
     options.update(DEFAULT_MODEL)
     options["radial_MLP"] = str(DEFAULT_MODEL["radial_MLP"])
@@ -349,6 +355,7 @@ def train(config: dict, run_dir, resume=False):
     parsed = tools.build_default_arg_parser().parse_args([f"--{key}={value}" for key, value in options.items()]
                                                         + ["--ema", "--amsgrad", "--save_cpu"])
     original_train, original_configure = tools.train, run_train.configure_model
+    original_setup_logger, original_metrics = tools.setup_logger, tools.MetricsLogger
 
     def coupled_model(*args, **kwargs):
         target_dtype = torch.get_default_dtype()
@@ -362,6 +369,8 @@ def train(config: dict, run_dir, resume=False):
 
     run_train.configure_model = coupled_model
     tools.train = lambda **kwargs: train_loop(run_dir, settings, resume, mode, cap, export_only, **kwargs)
+    tools.setup_logger = lambda **kwargs: original_setup_logger(**{**kwargs, "directory": None})
+    tools.MetricsLogger = TrainingMetrics
     previous_cwd = Path.cwd()
     attempt_status = "failed"
     try:
@@ -379,11 +388,11 @@ def train(config: dict, run_dir, resume=False):
         return progress
     except Exception as error:
         write_json(run_dir / "failure.json", dict(type=type(error).__name__, message=str(error),
-                                                  traceback=traceback.format_exc(),
                                                   process_seconds=time.perf_counter() - started))
         raise
     finally:
         tools.train, run_train.configure_model = original_train, original_configure
+        tools.setup_logger, tools.MetricsLogger = original_setup_logger, original_metrics
         os.chdir(previous_cwd)
         with (run_dir / "attempts.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(status=attempt_status, resume=bool(resume), epoch_cap=cap,

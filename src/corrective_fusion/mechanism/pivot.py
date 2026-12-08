@@ -90,21 +90,21 @@ def calibrate_pivot(seed, *, kind='fit', count=19999, order=19945,
     m,ks,directions=(12,[6,6],1) if kind=='fit' else (32,[4,5],2)
     specification={'seed':str(seed),'kind':kind,'count':count,'order':order,'dimension':dimension,'batch_size':batch_size}
     rng=np.random.Generator(np.random.PCG64DXSM(int(seed)))
-    values=[];elapsed_before=0.;audit={'min_norm2':float('inf'),'max_norm2':0.}
+    values=[];elapsed_before=0.
     path=Path(checkpoint) if checkpoint else None
     if path and path.exists():
         saved=json.loads(path.read_text())
         if saved['specification']!=specification:
             raise ValueError("枢轴恢复配置不一致，禁止重抽随机流")
         values=saved['values'];rng.bit_generator.state=saved['rng_state']
-        elapsed_before=saved['elapsed_seconds'];audit=saved['audit']
+        elapsed_before=saved['elapsed_seconds']
     start=time.perf_counter()
     def save():
         if path:
             path.parent.mkdir(parents=True,exist_ok=True)
             temp=path.with_suffix(path.suffix+'.tmp')
             temp.write_text(json.dumps({'specification':specification,'values':values,'rng_state':rng.bit_generator.state,
-                                       'elapsed_seconds':elapsed_before+time.perf_counter()-start,'audit':audit}),encoding='utf-8')
+                                       'elapsed_seconds':elapsed_before+time.perf_counter()-start}),encoding='utf-8')
             os.replace(temp,path)
     while len(values)<count:
         if max_seconds is not None and time.perf_counter()-start>=max_seconds:
@@ -117,8 +117,6 @@ def calibrate_pivot(seed, *, kind='fit', count=19999, order=19945,
             radii=rng.uniform(.96,1.04,(b,m,k))
             if not np.isfinite(norm2).all() or np.min(norm2)<np.finfo(float).tiny*dimension:
                 save();raise FloatingPointError('枢轴正规化超出算术证书范围；不得重抽')
-            audit['min_norm2']=min(audit['min_norm2'],float(norm2.min()))
-            audit['max_norm2']=max(audit['max_norm2'],float(norm2.max()))
             eta=x*np.sqrt(radii/norm2)[...,None]
             z=innovation_statistics(eta,directions)
             _,mean,sd=coordinate_moments(m,k,dimension,directions)
@@ -129,5 +127,5 @@ def calibrate_pivot(seed, *, kind='fit', count=19999, order=19945,
     return {**specification,'status':'complete','m':m,'innovations':ks,'directions':directions,
             'critical_fp64':critical,'roundoff_bound':bound,'critical_upper':float(np.nextafter(critical+bound,np.inf)),
             'rank_tail':(count+1-order)/(count+1),'calibration_rng':f'NumPy {np.__version__} / PCG64DXSM',
-            'elapsed_seconds':elapsed_before+time.perf_counter()-start,'audit':audit,
+            'elapsed_seconds':elapsed_before+time.perf_counter()-start,
             'demonstration':count!=19999 or order!=19945 or dimension!=512}

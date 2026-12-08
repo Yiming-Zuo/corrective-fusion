@@ -10,7 +10,6 @@ import os
 import resource
 import sqlite3
 import time
-import traceback
 import uuid
 from fractions import Fraction
 from pathlib import Path
@@ -165,9 +164,6 @@ class RunStore:
         except BaseException as error:
             stages[name].update(status="failed", finished_at=utc_now(),
                                 error_code=getattr(error, "code", type(error).__name__), error=str(error))
-            log = self.directory / "logs" / f"{name}-{attempts}.txt"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            log.write_text(traceback.format_exc(), encoding="utf-8")
             atomic_json(self.directory / "run.json", self.manifest)
             raise
         stages[name].update(status="complete", finished_at=utc_now(), output=str(output.relative_to(self.directory)))

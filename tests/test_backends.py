@@ -118,6 +118,7 @@ def test_hf_failure_charged_and_resume_does_not_replace_point(tmp_path, monkeypa
         backend.evaluate_with_cost(domain.reference[None], ["cal-0001"])
     assert len(calls) == 4
     assert backend.last_report["executed_calls"] == 0
+    assert not list(tmp_path.rglob("process.log"))
     altered = domain.reference.copy()
     altered[1, 0] += .01
     with pytest.raises(ValueError, match="恢复输入改变"):
@@ -300,6 +301,40 @@ def test_preparation_preserves_all_formal_identities_and_mapping(tmp_path):
         assert prepare_conformers(molecule, tmp_path / molecule, count=1) == identity
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_xtb_preparation_preserves_results_without_text_logs(tmp_path, monkeypatch, success):
+    from corrective_fusion.backends.prepare import optimize_xtb
+
+    (tmp_path / "identity.json").write_text(json.dumps({"symbols": ["H"], "conformer_count": 1}))
+    geometry = "1\ninterface fixture\nH 0 0 0\n"
+    (tmp_path / "conf-000.xyz").write_text(geometry)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        if command[-1] == "--version":
+            return subprocess.CompletedProcess(command, 0, "xtb version 6.7.1", "")
+        calls.append(command)
+        kwargs["stdout"].write("TOTAL ENERGY -1.250000\n")
+        if success:
+            kwargs["stdout"].write("GEOMETRY OPTIMIZATION CONVERGED\n")
+            (Path(kwargs["cwd"]) / "xtbopt.xyz").write_text(geometry)
+        return subprocess.CompletedProcess(command, 0 if success else 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if success:
+        result = optimize_xtb(tmp_path, tmp_path / "xtb-executable")
+        assert result[0]["energy_hartree"] == -1.25 and result[0]["status"] == "completed"
+        assert optimize_xtb(tmp_path, tmp_path / "xtb-executable") == result
+    else:
+        with pytest.raises(RuntimeError, match="停止后续作业"):
+            optimize_xtb(tmp_path, tmp_path / "xtb-executable")
+        with pytest.raises(RuntimeError, match="不自动重试"):
+            optimize_xtb(tmp_path, tmp_path / "xtb-executable")
+        result = json.loads((tmp_path / "xtb/conf-000/result.json").read_text())
+        assert result["status"] == "failed" and result["wall_seconds"] >= 0
+    assert len(calls) == 1 and not list(tmp_path.rglob("*.log"))
+
+
 def test_xtb_reference_control_singlepoint_resume_and_failure(tmp_path, monkeypatch):
     from corrective_fusion.backends.xtb import GFN2Energy, XTBFailure
     executable = tmp_path / "xtb"
@@ -323,3 +358,4 @@ def test_xtb_reference_control_singlepoint_resume_and_failure(tmp_path, monkeypa
     with pytest.raises(XTBFailure) as error:
         control.evaluate_with_cost(np.zeros((1,1,3)),["bank-0001"])
     assert error.value.report["failed_queries"] == 1 and error.value.report["control_calls"] == 1
+    assert not list(tmp_path.rglob("xtb.log"))

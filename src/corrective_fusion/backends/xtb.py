@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -79,10 +80,11 @@ class GFN2Energy:
                   "reused":False}
         start = time.perf_counter()
         try:
-            with (directory / "xtb.log").open("w") as log:
-                proc = subprocess.run(command, cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stream:
+                proc = subprocess.run(command, cwd=directory, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                       timeout=self.timeout_seconds, check=False)
-            log = (directory / "xtb.log").read_text(errors="replace")
+                stream.seek(0)
+                log = stream.read()
             energies = re.findall(r"TOTAL ENERGY\s+(-?\d+\.\d+(?:[Ee][+-]?\d+)?)", log)
             if proc.returncode != 0 or not energies or (directory / "NOT_CONVERGED").exists() or "SCC is NOT converged" in log:
                 raise RuntimeError(f"xTB 单点失败，returncode={proc.returncode}")

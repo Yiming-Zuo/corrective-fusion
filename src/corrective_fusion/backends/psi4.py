@@ -142,13 +142,12 @@ class Psi4Energy:
                 if not interpreter or not Path(interpreter).is_file() or not os.access(interpreter, os.X_OK):
                     raise FileNotFoundError(f"Psi4 解释器不可执行：{self.config.python}")
                 output = folder / "output.json"
-                with (folder / "process.log").open("w", encoding="utf-8") as stream:
-                    result = subprocess.run(_command(interpreter, "--preflight", folder / "input.json", output, self.config),
-                                            cwd=folder, stdout=stream, stderr=subprocess.STDOUT,
-                                            timeout=min(60.0, self.config.timeout_seconds), check=False)
+                result = subprocess.run(_command(interpreter, "--preflight", folder / "input.json", output, self.config),
+                                        cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                        timeout=min(60.0, self.config.timeout_seconds), check=False)
                 report = json.loads(output.read_text()) if output.exists() else {
                     "success": False, "failure_kind": "fatal_environment", "HF_calls": 0,
-                    "error": f"环境预检进程退出 {result.returncode}，详见 {folder / 'process.log'}"}
+                    "error": f"环境预检进程退出 {result.returncode}，未返回结构化结果"}
                 report["returncode"] = result.returncode
                 if result.returncode != 0:
                     report["success"] = False
@@ -227,9 +226,8 @@ class Psi4Energy:
             command = _command(self.config.python, "--worker", input_path, output_path, self.config)
             start = time.perf_counter()
             try:
-                with (attempt_dir / "process.log").open("w") as log:
-                    proc = subprocess.run(command, cwd=attempt_dir, stdout=log, stderr=subprocess.STDOUT,
-                                          timeout=self.config.timeout_seconds, check=False)
+                proc = subprocess.run(command, cwd=attempt_dir, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                      timeout=self.config.timeout_seconds, check=False)
                 event["returncode"] = proc.returncode
                 raw = json.loads(output_path.read_text()) if output_path.exists() else {}
                 event.update({k: raw[k] for k in ("cpu_seconds", "peak_rss_bytes", "compute_seconds", "error", "failure_kind", "scf_started") if k in raw})
@@ -392,7 +390,6 @@ def _worker(args):
         raw = psi4.schema_wrapper.run_qcschema(payload, clean=True, postclean=True)
         result["compute_seconds"] = time.perf_counter() - compute_start
         atomic = json.loads(raw.json())
-        _write(Path(args.output).parent / "atomic-result.json", atomic)
         if not atomic.get("success"):
             error = atomic.get("error", {})
             error_type = error.get("error_type", "UnknownError") if isinstance(error, dict) else "UnknownError"

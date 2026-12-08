@@ -17,6 +17,9 @@ def test_resume_keeps_frozen_results_and_failed_stage(tmp_path):
         assert run.stage("first", lambda: {"point": 1}) == {"point": 1}
         with pytest.raises(ValueError):
             run.stage("second", lambda: (_ for _ in ()).throw(ValueError("solver failed")), dependencies=("first",))
+        failed = run.manifest["stages"]["second"]
+        assert failed["status"] == "failed" and failed["error"] == "solver failed"
+        assert not (tmp_path / "logs").exists()
     with RunStore(tmp_path, {"seed": 3}) as run:
         assert run.stage("first", lambda: pytest.fail("已完成的阶段不应重算"))["point"] == 1
         assert run.stage("second", lambda: {"point": 2}, dependencies=("first",))["point"] == 2
