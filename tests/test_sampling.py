@@ -295,3 +295,97 @@ def test_shared_numerical_sampler_failure_has_no_fake_accepted_points():
     assert b.status == "failed" and b.failure["kind"] == "shared_sampler_error"
     assert len(b.y) == 8 and np.isfinite(b.y).all()
     assert b.counters["proposal_trace"][-1]["accepted_ids"] == []
+
+
+def test_fab_ais_deduplicates_to_exact_33_target_calls_with_identical_weights():
+    def log_target(y):
+        return 1.7 * torch.cos(y[:, 0]) - 12.0 * (y[:, 1] - 0.7).square()
+
+    cfg = FABConfig(batch_size=8, iterations=2, warmup=1, intermediate_distributions=8,
+                    leapfrog_steps=4, replay_updates=2, buffer_min_batches=2, buffer_max_batches=4, seed=1024)
+    f_dedup = flow()
+    f_ref = flow()
+    trainer = FABTrainer(f_dedup, log_target, cfg)
+    z_new, lw_new, lq_new, info_new = trainer.ais()
+    assert trainer.counters["target_evaluations"] == 8 * (1 + 8 * 4)
+
+    gen = torch.Generator().manual_seed(1024)
+    u = torch.rand((8, 2), dtype=torch.float64, generator=gen).clamp(
+        torch.finfo(torch.float64).eps / 2, 1 - torch.finfo(torch.float64).eps / 2
+    )
+    with torch.no_grad():
+        z, lq = f_ref.latent_from_uniform(u)
+        y, bd = f_ref.to_physical(z)
+        lp = log_target(y) + bd
+    betas = np.linspace(0.0, 1.0, 10)
+    lw = 2.0 * betas[1] * (lp - lq)
+    eps = torch.full((8,), cfg.step_size, dtype=torch.float64)
+    accs = []
+    for j in range(8):
+        beta = float(betas[j + 1])
+
+        def vg(zz):
+            zz = zz.detach().requires_grad_(True)
+            q = f_ref.latent_log_prob(zz)
+            yy, bld = f_ref.to_physical(zz)
+            p = log_target(yy) + bld
+            v = (1.0 - 2.0 * beta) * q + 2.0 * beta * p
+            g = torch.autograd.grad(v.sum(), zz)[0].clamp(-cfg.gradient_clip, cfg.gradient_clip)
+            return v.detach(), g.detach()
+
+        v0, g = vg(z)
+        m0 = torch.randn(z.shape, dtype=torch.float64, generator=gen)
+        m, pos = m0.clone(), z.clone()
+        for _ in range(4):
+            m = m + 0.5 * eps[j] * g
+            pos = f_ref.wrap(pos + eps[j] * m).detach()
+            v, g = vg(pos)
+            m = m + 0.5 * eps[j] * g
+        la = v - v0 + 0.5 * (m0.square().sum(-1) - m.square().sum(-1))
+        acc = torch.exp(torch.minimum(la, torch.zeros_like(la)))
+        uu = torch.rand(len(z), dtype=torch.float64, generator=gen)
+        z = torch.where((uu < acc)[:, None], pos, z)
+        accs.append(float(acc.mean()))
+        with torch.no_grad():
+            lq = f_ref.latent_log_prob(z)
+            yy, bld = f_ref.to_physical(z)
+            lp = log_target(yy) + bld
+            lw = lw + 2.0 * (betas[j + 2] - betas[j + 1]) * (lp - lq)
+
+    assert torch.allclose(z_new, z, atol=1e-12)
+    assert torch.allclose(lw_new, lw, atol=1e-12)
+    assert torch.allclose(lq_new, lq, atol=1e-12)
+    assert max(abs(a - b) for a, b in zip(info_new["hmc_acceptance"], accs)) < 1e-12
+
+
+def test_dual_region_warmstart_preserves_domain_and_populates_both_regions():
+    from corrective_fusion.backends.coordinates import MolecularDomain, build_zmatrix
+    from corrective_fusion.sampling import warmstart_flow_on_domain
+
+    xyz = np.array([[-.3, .92, 0.], [0., 0., 0.], [1.45, 0., 0.], [1.75, -.5, .77]])
+    bonds = [[0, 1, 1], [1, 2, 1], [2, 3, 1]]
+    bases, zmat = build_zmatrix([1, 8, 8, 1], bonds, xyz)
+    domain = MolecularDomain({
+        "symbols": ["H", "O", "O", "H"], "atomic_numbers": [1, 8, 8, 1],
+        "atom_maps": [1, 2, 3, 4], "reference_angstrom": xyz.tolist(), "bonds": bonds,
+        "base_atoms": bases, "z_matrix": zmat, "covalent_radii_angstrom": [.31, .66, .66, .31],
+        "main_torsion_indices": [0, 1, 2, 3], "carbon_stereocenters": [],
+    })
+    y_c = domain.reference_y.copy()
+    y_o = domain.reference_y.copy()
+    y_c[domain.dihedral_indices[0]] = 0.6
+    y_o[domain.dihedral_indices[0]] = 2.5
+    xyz_c = domain.to_cartesian(y_c[None])[0]
+    xyz_o = domain.to_cartesian(y_o[None])[0]
+    assert domain.valid(np.stack([y_c, y_o])).all()
+    assert set(domain.region(np.stack([y_c, y_o])).tolist()) == {0, 1}
+
+    lower0, upper0, periodic0, vol0 = domain.lower.copy(), domain.upper.copy(), domain.periodic.copy(), domain.box_volume
+    fl = BoxSplineFlow(domain.lower, domain.upper, domain.periodic, FlowConfig(layers=2, hidden=16, bins=4, seed=1024))
+    ws = warmstart_flow_on_domain(fl, domain, seed_conformers_xyz=[xyz_c, xyz_o],
+                                  steps=60, batch_size=64, probe_samples=256)
+    assert np.array_equal(domain.lower, lower0) and np.array_equal(domain.upper, upper0)
+    assert np.array_equal(domain.periodic, periodic0) and domain.box_volume == vol0
+    assert ws["status"] == "completed"
+    assert ws["post_legal_fraction"] >= 0.5
+    assert ws["post_region_counts"][0] > 0 and ws["post_region_counts"][1] > 0

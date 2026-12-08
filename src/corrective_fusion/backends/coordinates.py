@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from itertools import combinations
 from fractions import Fraction
 import json
@@ -105,6 +106,8 @@ class MolecularDomain:
             torch.stack([t.ic_transform.mean_bonds[indices], t.ic_transform.mean_angles[indices],
                          t.ic_transform.mean_dih[indices]], dim=1).flatten(),
         ])
+        self._device_transforms = {torch.device("cpu"): (self.transform, self.offset)}
+        self._device_validation_cache = {}
         self.bond_indices = np.array([0, 1] + list(range(3, self.dimension, 3)))
         self.angle_indices = np.array([2] + list(range(4, self.dimension, 3)))
         self.dihedral_indices = np.array(list(range(5, self.dimension, 3)))
@@ -157,11 +160,49 @@ class MolecularDomain:
     def from_json(cls, path):
         return cls(json.loads(Path(path).read_text(encoding="utf-8")))
 
+    def _transform_for(self, device):
+        device = torch.device(device)
+        cached = self._device_transforms.get(device)
+        if cached is not None:
+            return cached
+        if device.type == "cpu":
+            pair = (self.transform, self.offset)
+        else:
+            pair = (copy.deepcopy(self.transform).to(device), self.offset.to(device))
+        self._device_transforms[device] = pair
+        return pair
+
+    def _validation_tensors(self, device, dtype):
+        key = (torch.device(device), dtype)
+        cached = self._device_validation_cache.get(key)
+        if cached is not None:
+            return cached
+        cached = {
+            "non_periodic": torch.as_tensor(~self.periodic, dtype=torch.bool, device=device),
+            "lower_np": torch.as_tensor(self.lower[~self.periodic], dtype=dtype, device=device),
+            "upper_np": torch.as_tensor(self.upper[~self.periodic], dtype=dtype, device=device),
+            "bond_i": torch.as_tensor(self.bond_pairs[:, 0], dtype=torch.long, device=device),
+            "bond_j": torch.as_tensor(self.bond_pairs[:, 1], dtype=torch.long, device=device),
+            "bond_lower": torch.as_tensor(self.bond_lower, dtype=dtype, device=device),
+            "bond_upper": torch.as_tensor(self.bond_upper, dtype=dtype, device=device),
+            "ang_a": torch.as_tensor(self.angle_triples[:, 0], dtype=torch.long, device=device),
+            "ang_b": torch.as_tensor(self.angle_triples[:, 1], dtype=torch.long, device=device),
+            "ang_c": torch.as_tensor(self.angle_triples[:, 2], dtype=torch.long, device=device),
+            "angle_lower": torch.as_tensor(self.angle_lower, dtype=dtype, device=device),
+            "angle_upper": torch.as_tensor(self.angle_upper, dtype=dtype, device=device),
+            "pair_i": torch.as_tensor(self.all_pairs[:, 0], dtype=torch.long, device=device),
+            "pair_j": torch.as_tensor(self.all_pairs[:, 1], dtype=torch.long, device=device),
+            "thresholds": torch.as_tensor(self.connectivity_thresholds, dtype=dtype, device=device),
+            "expected_bonds": torch.as_tensor(self.expected_bonds, dtype=torch.bool, device=device),
+        }
+        self._device_validation_cache[key] = cached
+        return cached
+
     def to_cartesian_torch(self, y):
         if y.ndim != 2 or y.shape[1] != self.dimension:
             raise ValueError("内坐标必须为 (batch,3N−6)")
-        t = self.transform.to(y.device)
-        xyz, _ = t.inverse(y - self.offset.to(y.device))
+        transform, offset = self._transform_for(y.device)
+        xyz, _ = transform.inverse(y - offset)
         return xyz.reshape(-1, self.n_atoms, 3)
 
     def to_cartesian(self, y):
@@ -170,8 +211,9 @@ class MolecularDomain:
 
     def from_cartesian(self, xyz):
         with torch.no_grad():
-            y, _ = self.transform.cpu()(torch.as_tensor(np.asarray(xyz), dtype=torch.float64).reshape(-1, 3 * self.n_atoms))
-            y = (y + self.offset.cpu()).numpy()
+            transform, offset = self._transform_for("cpu")
+            y, _ = transform(torch.as_tensor(np.asarray(xyz), dtype=torch.float64).reshape(-1, 3 * self.n_atoms))
+            y = (y + offset).numpy()
         y[:, self.dihedral_indices] = (y[:, self.dihedral_indices] + np.pi) % (2 * np.pi) - np.pi
         return y
 
@@ -182,6 +224,43 @@ class MolecularDomain:
         y = np.asarray(y, dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
             return 2 * np.log(y[:, self.bond_indices]).sum(axis=1) + np.log(np.sin(y[:, self.angle_indices])).sum(axis=1)
+
+    def valid_cartesian_torch(self, xyz):
+        xyz = xyz.reshape(-1, self.n_atoms, 3)
+        if len(xyz) == 0:
+            return torch.zeros((0,), dtype=torch.bool, device=xyz.device)
+        c = self._validation_tensors(xyz.device, xyz.dtype)
+        lengths = torch.linalg.norm(xyz[:, c["bond_i"]] - xyz[:, c["bond_j"]], dim=-1)
+        u = xyz[:, c["ang_a"]] - xyz[:, c["ang_b"]]
+        v = xyz[:, c["ang_c"]] - xyz[:, c["ang_b"]]
+        denom = torch.linalg.norm(u, dim=-1) * torch.linalg.norm(v, dim=-1)
+        cos_ang = torch.clamp((u * v).sum(dim=-1) / denom, -1.0, 1.0)
+        angles = torch.acos(cos_ang)
+        distances = torch.linalg.norm(xyz[:, c["pair_i"]] - xyz[:, c["pair_j"]], dim=-1)
+        result = (
+            torch.isfinite(xyz).all(dim=(1, 2))
+            & ((lengths >= c["bond_lower"]) & (lengths <= c["bond_upper"])).all(dim=1)
+            & ((angles >= c["angle_lower"]) & (angles <= c["angle_upper"])).all(dim=1)
+            & (distances >= 0.65).all(dim=1)
+            & ((distances < c["thresholds"]) == c["expected_bonds"]).all(dim=1)
+        )
+        for item in self.stereo:
+            a, b, c_idx, d = item["neighbors"]
+            mat = torch.stack([xyz[:, a] - xyz[:, d], xyz[:, b] - xyz[:, d], xyz[:, c_idx] - xyz[:, d]], dim=1)
+            volume = torch.linalg.det(mat)
+            result = result & (volume * item["sign"] > 0)
+        return result
+
+    def valid_torch(self, y):
+        c = self._validation_tensors(y.device, y.dtype)
+        finite = torch.isfinite(y).all(dim=1)
+        within = ((y[:, c["non_periodic"]] >= c["lower_np"]) & (y[:, c["non_periodic"]] <= c["upper_np"])).all(dim=1)
+        result = torch.zeros(len(y), dtype=torch.bool, device=y.device)
+        rows = finite & within
+        if bool(rows.any()):
+            with torch.no_grad():
+                result[rows] = self.valid_cartesian_torch(self.to_cartesian_torch(y[rows]))
+        return result
 
     def valid_cartesian(self, xyz):
         xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, self.n_atoms, 3)

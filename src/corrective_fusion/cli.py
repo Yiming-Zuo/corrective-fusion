@@ -43,8 +43,9 @@ def flow_train(config, molecule, output, *, resume=False, steps=None):
     entry = next((m for m in config["molecules"] if m["id"] == molecule), None)
     if entry is None:
         raise ValueError("分子不在当前固定面板")
-    domain = MolecularDomain.from_json(resolve_path(config, entry["domain"]))
-    from .backends.prepare import validate_frozen_identity
+    domain_path = resolve_path(config, entry["domain"])
+    domain = MolecularDomain.from_json(domain_path)
+    from .backends.prepare import read_xyz, validate_frozen_identity
     validate_frozen_identity(molecule, domain)
     source_spec = dict(config["sources"]["off24-medium"])
     if (source_spec.get("release"), source_spec.get("size")) != ("MACE-OFF24", "medium"):
@@ -55,14 +56,40 @@ def flow_train(config, molecule, output, *, resume=False, steps=None):
     with source_path.open("rb") as stream:
         source_spec["artifact_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     flow = BoxSplineFlow(domain.lower, domain.upper, domain.periodic, config["flow"]).to(config.get("device", "cpu"))
-    trainer = FABTrainer(flow, molecular_log_target(domain, target, config["rt_kcal_mol"]),
-        config["fab"], target_identity={"domain": domain.record, "source": source_spec, "rt": config["rt_kcal_mol"]})
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     checkpoint = output / "checkpoint.pt"
+    warmstart_path = output / "warmstart.json"
+    warmstart_report = None
     if checkpoint.exists():
         if not resume:
             raise ValueError("已有flow断点，请使用 --resume")
+        if warmstart_path.exists():
+            warmstart_report = json.loads(warmstart_path.read_text(encoding="utf-8"))
+    else:
+        from .sampling.training import warmstart_flow_on_domain
+        xtb_dir = domain_path.parent / "xtb"
+        seed_xyz = []
+        if xtb_dir.is_dir():
+            summary_path = xtb_dir / "summary.json"
+            if summary_path.is_file():
+                records = [
+                    row for row in json.loads(summary_path.read_text(encoding="utf-8")).get("records", [])
+                    if row.get("status") == "completed" and (xtb_dir / row["name"] / "xtbopt.xyz").is_file()
+                ]
+                records.sort(key=lambda row: (row["energy_hartree"], row["name"]))
+                for row in records:
+                    seed_xyz.append(read_xyz(xtb_dir / row["name"] / "xtbopt.xyz", domain.symbols))
+            else:
+                for path in sorted(xtb_dir.glob("conf-*/xtbopt.xyz")):
+                    seed_xyz.append(read_xyz(path, domain.symbols))
+        warmstart_report = warmstart_flow_on_domain(
+            flow, domain, seed_conformers_xyz=seed_xyz or None, seed=flow.config.seed
+        )
+        atomic_json(warmstart_path, warmstart_report)
+    trainer = FABTrainer(flow, molecular_log_target(domain, target, config["rt_kcal_mol"]),
+        config["fab"], target_identity={"domain": domain.record, "source": source_spec, "rt": config["rt_kcal_mol"]})
+    if checkpoint.exists():
         trainer.resume(checkpoint)
     try:
         trainer.train(checkpoint, steps=steps, callback=lambda row: progress(row))
@@ -75,11 +102,12 @@ def flow_train(config, molecule, output, *, resume=False, steps=None):
         trainer.flow.save(output / "flow.pt")
     report = {"status": status, "molecule": molecule, "molecule_label": molecule_label(molecule), "iterations": trainer.iteration,
               "counters": trainer.counters, "source_events": target.events,
+              "warmstart": warmstart_report,
               "domain": domain.record, "configuration": config,
               "flow": str(output / "flow.pt") if status == "frozen" else None,
               "flow_artifact": trainer.flow.artifact_identity() if status == "frozen" else None,
               "process_seconds": sum(json.loads(row)["process_seconds"] for row in (output / "attempts.jsonl").read_text().splitlines())}
-    preparation = resolve_path(config, entry["domain"]).parent / "preparation-report.json"
+    preparation = domain_path.parent / "preparation-report.json"
     report["preparation"] = json.loads(preparation.read_text()) if preparation.exists() else None
     report["setup_scope"] = "complete_preparation_and_flow" if preparation.exists() else "setup_scope_unresolved"
     atomic_json(output / "report.json", report)

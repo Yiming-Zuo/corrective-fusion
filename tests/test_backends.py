@@ -359,3 +359,150 @@ def test_xtb_reference_control_singlepoint_resume_and_failure(tmp_path, monkeypa
         control.evaluate_with_cost(np.zeros((1,1,3)),["bank-0001"])
     assert error.value.report["failed_queries"] == 1 and error.value.report["control_calls"] == 1
     assert not list(tmp_path.rglob("xtb.log"))
+
+
+def test_valid_torch_matches_numpy_and_preserves_frozen_box():
+    xyz_hooh = np.array([[-.3, .92, 0.], [0., 0., 0.], [1.45, 0., 0.], [1.75, -.5, .77]])
+    bonds_hooh = [[0, 1, 1], [1, 2, 1], [2, 3, 1]]
+    bases_hooh, zmat_hooh = build_zmatrix([1, 8, 8, 1], bonds_hooh, xyz_hooh)
+    hooh = MolecularDomain({
+        "symbols": ["H", "O", "O", "H"], "atomic_numbers": [1, 8, 8, 1],
+        "atom_maps": [1, 2, 3, 4], "reference_angstrom": xyz_hooh.tolist(), "bonds": bonds_hooh,
+        "base_atoms": bases_hooh, "z_matrix": zmat_hooh, "covalent_radii_angstrom": [.31, .66, .66, .31],
+        "main_torsion_indices": [0, 1, 2, 3], "carbon_stereocenters": [],
+    })
+    nh3 = MolecularDomain(ammonia_record())
+    rng = np.random.default_rng(1024)
+    for domain in (nh3, hooh):
+        lower0, upper0, periodic0, vol0 = domain.lower.copy(), domain.upper.copy(), domain.periodic.copy(), domain.box_volume
+        y_valid = domain.reference_y + rng.normal(0.0, 0.03, (64, domain.dimension))
+        y_unif = rng.uniform(domain.lower, domain.upper, (58, domain.dimension))
+        y_edge = np.repeat(domain.reference_y[None], 6, axis=0)
+        y_edge[0, domain.bond_indices[0]] = domain.lower[domain.bond_indices[0]] - 0.1
+        y_edge[1, domain.bond_indices[0]] = domain.upper[domain.bond_indices[0]] + 0.1
+        y_edge[2, domain.angle_indices[0]] = domain.lower[domain.angle_indices[0]] - 0.5
+        y_edge[3, domain.angle_indices[0]] = domain.upper[domain.angle_indices[0]] + 0.5
+        y_edge[4, 0] = np.nan
+        y_edge[5, 0] = np.inf
+        y = np.concatenate([y_valid, y_unif, y_edge], axis=0)
+        y[:, domain.dihedral_indices] = (y[:, domain.dihedral_indices] + np.pi) % (2 * np.pi) - np.pi
+        mask_np = domain.valid(y)
+        mask_th = domain.valid_torch(torch.tensor(y, dtype=torch.float64)).numpy()
+        assert np.array_equal(mask_np, mask_th)
+        assert domain._transform_for("cpu") is domain._transform_for(torch.device("cpu"))
+        assert np.array_equal(domain.lower, lower0) and np.array_equal(domain.upper, upper0)
+        assert np.array_equal(domain.periodic, periodic0) and domain.box_volume == vol0
+
+
+def test_batched_mace_and_aimnet2_chunking_costs_and_autograd(tmp_path, monkeypatch):
+    import types
+    import corrective_fusion.backends.potentials as potentials
+
+    seen_compute_force = []
+
+    class DummyMACEModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.atomic_numbers = torch.tensor([1, 8], dtype=torch.long)
+            self.r_max = 5.0
+
+        def forward(self, batch_dict, compute_force=False):
+            seen_compute_force.append(bool(compute_force))
+            pos = batch_dict["positions"]
+            batch_vec = batch_dict["batch"]
+            b = int(batch_vec.max().item()) + 1
+            sq = pos.square().sum(dim=-1)
+            energy = torch.zeros(b, dtype=pos.dtype, device=pos.device)
+            energy.scatter_add_(0, batch_vec, 0.5 * sq)
+            out = {"energy": energy}
+            if compute_force:
+                grad = torch.autograd.grad(energy.sum(), pos, create_graph=False)[0]
+                out["forces"] = -grad
+            return out
+
+    class FakeMACECalculator:
+        def __init__(self, model_paths, device="cpu", default_dtype="float64"):
+            self.models = [DummyMACEModel()]
+            self.energy_units_to_eV = 1.0
+
+    import mace.calculators as mace_calculators
+    monkeypatch.setattr(mace_calculators, "MACECalculator", FakeMACECalculator)
+
+    model_file = tmp_path / "dummy.model"
+    model_file.write_bytes(b"dummy")
+    pot2 = MACEPotential(model_file, [8, 1, 1], device="cpu", name="dummy-mace", max_batch_size=2)
+    pot16 = MACEPotential(model_file, [8, 1, 1], device="cpu", name="dummy-mace", max_batch_size=16)
+
+    rng = np.random.default_rng(42)
+    coords = rng.normal(0.0, 1.0, (5, 3, 3))
+    e2, costs2 = pot2.evaluate_with_cost(coords)
+    e16, _ = pot16.evaluate_with_cost(coords)
+    g2 = pot2.gradient(coords)
+    g16 = pot16.gradient(coords)
+    expected_e = 0.5 * np.sum(coords ** 2, axis=(1, 2)) * potentials.EV_TO_KCAL_MOL
+    expected_g = coords * potentials.EV_TO_KCAL_MOL
+    assert np.allclose(e2, expected_e, atol=1e-12) and np.allclose(e2, e16, atol=1e-12)
+    assert np.allclose(g2, expected_g, atol=1e-12) and np.allclose(g2, g16, atol=1e-12)
+    assert len(costs2) == 5 and all(row["member_calls"] == 1 and row["wall_seconds"] >= 0 for row in costs2)
+
+    seen_compute_force.clear()
+    x_req = torch.tensor(coords, dtype=torch.float64, requires_grad=True)
+    e_torch = pot2.energy_torch(x_req)
+    g_torch = torch.autograd.grad(e_torch.sum(), x_req)[0].detach().numpy()
+    assert all(seen_compute_force) and len(seen_compute_force) == 3
+    assert np.allclose(e_torch.detach().numpy(), expected_e, atol=1e-12)
+    assert np.allclose(g_torch, expected_g, atol=1e-12)
+
+    seen_compute_force.clear()
+    with torch.no_grad():
+        e_ng = pot2.energy_torch(x_req.detach()).numpy()
+    assert all(flag is False for flag in seen_compute_force) and len(seen_compute_force) == 3
+    assert np.allclose(e_ng, expected_e, atol=1e-12)
+
+    empty_e, empty_c = pot2.evaluate_with_cost(np.empty((0, 3, 3)))
+    assert empty_e.shape == (0,) and empty_c == []
+
+    # Batched AIMNet2Mean chunking, member cost accounting, and non-finite error check
+    class FakeAIMNetCalc:
+        def __init__(self, scale):
+            self.scale = scale
+            self.has_external_dftd3 = False
+            self.model = torch.nn.Linear(1, 1, dtype=torch.float64)
+
+        def __call__(self, data, forces=False):
+            coord = torch.as_tensor(data["coord"], dtype=torch.float64)
+            if coord.ndim == 2:
+                e = self.scale * 0.5 * coord.square().sum().reshape(1)
+                f = -self.scale * coord
+            else:
+                e = self.scale * 0.5 * coord.square().sum(dim=(1, 2))
+                f = -self.scale * coord
+            return {"energy": e, **({"forces": f} if forces else {})}
+
+    fake_aimnet = types.ModuleType("aimnet")
+    fake_aimnet_calc = types.ModuleType("aimnet.calculators")
+    fake_aimnet_calc.AIMNet2Calculator = object
+    monkeypatch.setitem(sys.modules, "aimnet", fake_aimnet)
+    monkeypatch.setitem(sys.modules, "aimnet.calculators", fake_aimnet_calc)
+
+    jpts = []
+    for k in range(4):
+        p = tmp_path / f"member_{k}.jpt"
+        p.write_bytes(b"jpt")
+        jpts.append(p)
+    scales = {str(p.resolve()): float(k + 1) for k, p in enumerate(jpts)}
+    monkeypatch.setattr(potentials, "_load_aimnet_legacy", lambda cls, path, device: FakeAIMNetCalc(scales[str(Path(path).resolve())]))
+
+    aim2 = AIMNet2Mean(jpts, [8, 1, 1], device="cpu", max_batch_size=2)
+    aim1 = AIMNet2Mean(jpts, [8, 1, 1], device="cpu", max_batch_size=1)
+    ae2, ac2 = aim2.evaluate_with_cost(coords)
+    ae1, _ = aim1.evaluate_with_cost(coords)
+    ag2 = aim2.gradient(coords)
+    ag1 = aim1.gradient(coords)
+    assert np.allclose(ae2, ae1, atol=1e-12) and np.allclose(ag2, ag1, atol=1e-12)
+    assert len(ac2) == 5 and all(row["member_calls"] == 4 and row["wall_seconds"] >= 0 for row in ac2)
+
+    bad_coords = coords.copy()
+    bad_coords[2, 0, 0] = np.nan
+    with pytest.raises(FloatingPointError):
+        aim2.evaluate(bad_coords)
