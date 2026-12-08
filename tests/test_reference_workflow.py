@@ -112,6 +112,13 @@ def test_hf_failure_resumes_same_persisted_reference_geometry(tmp_path, monkeypa
     altered = dict(settings, reference_hf=24)
     with pytest.raises(RunError, match="冻结"):
         run_reference(base, [state], queries, tmp_path / "ref", altered, 64, base_mass=state["constant"])
+    inputs_path = tmp_path / "ref/inputs.json"
+    saved_inputs = json.loads(inputs_path.read_text())
+    assert saved_inputs["reference_mixture"] == {"base": 0.75, "adopted": 0.25}
+    saved_inputs.pop("reference_mixture")
+    inputs_path.write_text(json.dumps(saved_inputs))
+    with pytest.raises(RunError, match="冻结"):
+        run_reference(base, [state], queries, tmp_path / "ref", settings, 64, base_mass=state["constant"])
     ledger.close()
 
 
@@ -121,10 +128,10 @@ def test_unknown_normalizers_are_propagated_through_every_density(tmp_path):
     states = _states([state])
     y = base.sample_pre(32, np.random.default_rng(55))
     data = {"region": base.domain.region(y), "log_pre": base.log_pre(y), "tilt": np.zeros((32, 1))}
-    b, w = {"estimate": 1., "bounds": [.8, 1.]}, {"estimate": 1., "bounds": [.9, 1.]}
-    point = _density_arrays(base, data, states, states, b, w)
-    lower = _density_arrays(base, data, states, states, b, w, "lower")
-    upper = _density_arrays(base, data, states, states, b, w, "upper")
+    b = {"estimate": 1., "bounds": [.8, 1.]}
+    point = _density_arrays(base, data, states, states, b)
+    lower = _density_arrays(base, data, states, states, b, "lower")
+    upper = _density_arrays(base, data, states, states, b, "upper")
     assert np.all(lower[0] <= point[0]) and np.all(upper[0] >= point[0])
     assert np.any(lower[1] != upper[1])
     ci = _outer_mean(np.array([.1, .2, .15]), np.array([.3, .5, .4]), (0., 1.), .05)
@@ -140,19 +147,22 @@ def test_reference_range_branch_keeps_valid_but_imprecise_result_unresolved(tmp_
     fmax = np.exp(cert["log_f_bounds"]["global"][1] + queries.anchor["hf_kcal_mol"]/queries.rt)
     hmax = np.exp(cert["log_jacobian_bounds"][1] + np.abs(system.source_coefficients[3]).sum()
                   + queries.anchor["control_kcal_mol"]/queries.rt)
-    gu = 100*np.exp(base.log_volume)*fmax
-    hu = 100*np.exp(base.log_volume)*hmax
+    scale = np.nextafter(200.0 / 3.0, np.inf)
+    gu = scale*np.exp(base.log_volume)*fmax
+    hu = scale*np.exp(base.log_volume)*hmax
     settings["reference_ranges"] = {
-        "certificate_id": "analytic-fixture-range", "provenance": "解析三角/平方能量界、J界和qpre>=.02/volume",
+        "certificate_id": "analytic-fixture-range", "provenance": "解析三角/平方能量界、J界和0.75*qpre>=.015/volume",
         "domain": system.domain.record, "flow_artifact": base.flow.artifact_identity(),
         "target_identity": queries.target_identity,
         "energy_anchor_kcal_mol": queries.anchor["hf_kcal_mol"],
         "control_energy_anchor_kcal_mol": queries.anchor["control_kcal_mol"],
         "labels": ["I/0", "I/1", "K/g0/ss/0", "K/g0/ss/1"],
-        "g": [[0, gu], [0, gu], [0, 2*gu*gu], [0, 2*gu*gu]],
-        "h": [[0, hu], [0, hu], [0, 2*hu*hu], [0, 2*hu*hu]],
+        "g": [[0, gu], [0, gu], [0, (4/3)*gu*gu], [0, (4/3)*gu*gu]],
+        "h": [[0, hu], [0, hu], [0, (4/3)*hu*hu], [0, (4/3)*hu*hu]],
     }
     result = run_reference(base, [state], queries, tmp_path / "certified", settings, 815, base_mass=state["constant"])
+    assert set(result["density_constants"].keys()) == {"base"}
+    assert "wide" not in json.loads((tmp_path / "certified/mass_set.json").read_text())
     assert result["integral_intervals"] is not None
     assert result["status"] == "unresolved"
     assert result["precision"]["fallback_passed"] is False
@@ -248,6 +258,10 @@ def test_global_component_budget_and_absolute_anchor_translation(tmp_path):
         for original, changed in zip(ranges[key], translated[key]):
             assert changed[0] <= original[0]+shift <= original[1]+shift <= changed[1]
     assert ranges["log_v_bounds"][0] == [-4, 2]
+    with mp.workdps(100):
+        expected_i0 = (mp.mpf(4) / mp.mpf(3)) * mp.exp(mp.mpf(translated["log_v_bounds"][0][1]))
+        assert mp.mpf(translated["g"][0][1]) >= expected_i0
+        assert mp.mpf(translated["g"][0][1]) < mp.mpf("1.0001") * expected_i0
     ledger.close()
 
 

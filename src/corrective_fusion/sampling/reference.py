@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from .rejection import (SampleBatch, SamplerFailed, SamplingExhausted, open_uniform, regional_sample,
+from .rejection import (SampleBatch, SamplerFailed, SamplingExhausted, regional_sample,
                         validate_alpha, _check_rejection_request)
 
 
@@ -24,25 +24,24 @@ class ReferenceState:
 
 
 class DefensiveReference:
-    def __init__(self, base, states, log_base_legal_mass, log_wide_legal_mass):
+    def __init__(self, base, states, log_base_legal_mass):
         if not states:
             raise ValueError("防御参考需所有已冻结采用状态")
-        if not np.all(np.isfinite([log_base_legal_mass, log_wide_legal_mass])):
-            raise ValueError("参考密度需要base与wide合法质量，不能假定为1")
+        if not np.isfinite(log_base_legal_mass):
+            raise ValueError("参考密度需要base合法质量，不能假定为1")
         self.base, self.states = base, tuple(states)
         self.log_base_legal_mass = float(log_base_legal_mass)
-        self.log_wide_legal_mass = float(log_wide_legal_mass)
 
-    def with_masses(self, base_mass, wide_mass, state_masses):
+    def with_masses(self, base_mass, state_masses):
 
         if len(state_masses) != len(self.states):
             raise ValueError("联合常数向量与冻结候选数不同")
         states = [ReferenceState(s.features_fn, s.alpha, s.quota, np.log(a), s.identifier)
                   for s, a in zip(self.states, state_masses)]
-        return DefensiveReference(self.base, states, np.log(base_mass), np.log(wide_mass))
+        return DefensiveReference(self.base, states, np.log(base_mass))
 
-    def log_prob_joint(self, y, *, base_mass, wide_mass, state_masses):
-        return self.with_masses(base_mass, wide_mass, state_masses).log_prob(y)
+    def log_prob_joint(self, y, *, base_mass, state_masses):
+        return self.with_masses(base_mass, state_masses).log_prob(y)
 
     def log_prob(self, y):
         y = np.asarray(y, dtype=float)
@@ -51,8 +50,7 @@ class DefensiveReference:
         if not valid.any():
             return answer
         points = y[valid]
-        components = [math.log(.5) + self.base.log_pre(points) - self.log_base_legal_mass,
-                      np.full(len(points), math.log(.25) - self.base.log_volume - self.log_wide_legal_mass)]
+        components = [math.log(.75) + self.base.log_pre(points) - self.log_base_legal_mass]
         for state in self.states:
             for region, proportion in ((0, state.quota / 8), (1, 1 - state.quota / 8)):
                 components.append(math.log(.25 / len(self.states) * proportion)
@@ -61,22 +59,18 @@ class DefensiveReference:
         answer[valid] = np.logaddexp.reduce(np.stack(components), axis=0)
         return answer
 
-    def _legal_sample(self, count, rng, wide, max_proposals, chunk_size, start_id):
+    def _legal_sample(self, count, rng, max_proposals, chunk_size, start_id):
         points, identifiers, accepted, drawn = [], [], 0, 0
         while accepted < count and (max_proposals is None or drawn < max_proposals):
             size = chunk_size if max_proposals is None else min(chunk_size, max_proposals - drawn)
-            if wide:
-                y = self.base.lower + (self.base.upper - self.base.lower) * open_uniform(rng, (size, self.base.dimension))
-            else:
-                y = self.base.sample_pre(size, rng)
+            y = self.base.sample_pre(size, rng)
             mask = np.asarray(self.base.domain.valid(y), bool)
             idx = np.flatnonzero(mask)[:count - accepted]
             points.append(y[idx])
             identifiers.append(start_id + drawn + idx)
             drawn += size
             accepted += len(idx)
-        counters = {"pre_proposals": drawn, "mask_evaluations": drawn, "accepted": accepted,
-                    "wide_proposals": drawn if wide else 0}
+        counters = {"pre_proposals": drawn, "mask_evaluations": drawn, "accepted": accepted}
         complete = accepted == count
         failure = None if complete else {"kind": "proposal_cap", "limit": max_proposals}
         batch = SampleBatch(np.concatenate(points) if points else np.empty((0, self.base.dimension)),
@@ -89,7 +83,7 @@ class DefensiveReference:
     def sample(self, n, rng, *, max_proposals=None, chunk_size=1024, stream_id="reference"):
         _check_rejection_request([n], 0, chunk_size, max_proposals)
         start = time.perf_counter()
-        weights = [.5, .25]
+        weights = [.75]
         for state in self.states:
             weights.extend([.25 / len(self.states) * state.quota / 8,
                             .25 / len(self.states) * (1 - state.quota / 8)])
@@ -110,11 +104,11 @@ class DefensiveReference:
                     "completed_y": output[completed].copy(), "completed_ids": ids[completed].copy(),
                     "failure_kind": "proposal_cap"})
             try:
-                if component < 2:
-                    batch = self._legal_sample(len(where), rng, component == 1, remaining, chunk_size, total_draws)
+                if component == 0:
+                    batch = self._legal_sample(len(where), rng, remaining, chunk_size, total_draws)
                 else:
-                    state = self.states[(component - 2) // 2]
-                    region = (component - 2) % 2
+                    state = self.states[(component - 1) // 2]
+                    region = (component - 1) % 2
                     batch = regional_sample(self.base, state.features_fn, state.alpha, region, len(where), rng,
                                             max_proposals=remaining, chunk_size=chunk_size, start_id=total_draws)
             except SamplerFailed as exc:
@@ -156,7 +150,7 @@ def _mass_info(value):
 class ReferenceMixture(DefensiveReference):
 
 
-    def __init__(self, base, states, wide_mass, base_mass):
+    def __init__(self, base, states, base_mass):
         converted, intervals = [], []
         for state in states:
             if isinstance(state, ReferenceState):
@@ -175,22 +169,19 @@ class ReferenceMixture(DefensiveReference):
         if bm.shape == (2,):
             bm, bb = bm.sum(), bb.sum(axis=0)
             bb = np.asarray([np.nextafter(bb[0], -np.inf), np.nextafter(bb[1], np.inf)])
-        wm, wb = _mass_info(wide_mass)
-        if np.ndim(bm) != 0 or np.ndim(wm) != 0:
-            raise ValueError("base与wide的合法质量应为标量")
-        self.base_bounds, self.wide_bounds = np.asarray(bb), np.asarray(wb)
+        if np.ndim(bm) != 0:
+            raise ValueError("base的合法质量应为标量")
+        self.base_bounds = np.asarray(bb)
         self.state_bounds = np.asarray(intervals)
-        super().__init__(base, converted, float(np.log(bm)), float(np.log(wm)))
+        super().__init__(base, converted, float(np.log(bm)))
 
     def log_prob_interval(self, y):
 
         upper_mass = self.state_bounds[:, :, 1]
         lower_mass = self.state_bounds[:, :, 0]
-        low = self.log_prob_joint(y, base_mass=self.base_bounds[1], wide_mass=self.wide_bounds[1],
-                                  state_masses=upper_mass)
-        if min(self.base_bounds[0], self.wide_bounds[0], float(lower_mass.min())) <= 0:
+        low = self.log_prob_joint(y, base_mass=self.base_bounds[1], state_masses=upper_mass)
+        if min(self.base_bounds[0], float(lower_mass.min())) <= 0:
             high = np.full(len(y), np.inf)
         else:
-            high = self.log_prob_joint(y, base_mass=self.base_bounds[0], wide_mass=self.wide_bounds[0],
-                                       state_masses=lower_mass)
+            high = self.log_prob_joint(y, base_mass=self.base_bounds[0], state_masses=lower_mass)
         return np.nextafter(low, -np.inf), np.nextafter(high, np.inf)

@@ -130,3 +130,24 @@ def test_default_seed_is_shared_by_configs_and_runtime_defaults():
     assert ROOT_SEED == FlowConfig().seed == FABConfig().seed == 1024
     assert inspect.signature(prepare_conformers).parameters['seed'].default == 1024
     assert training_jobs('aspirin') == training_jobs('aspirin', root_seed=1024)
+
+
+def test_fab_default_iterations_align_with_50000_replay_updates():
+    from corrective_fusion.sampling.training import FABConfig
+
+    assert FABConfig().iterations == 6250
+    assert FABConfig().iterations * FABConfig().replay_updates == 50000
+    for name in ('physical', 'development'):
+        config = load_preset(name)
+        assert config['fab']['iterations'] == 6250
+        assert config['fab']['iterations'] * config['fab']['replay_updates'] == 50000
+        validate_physical_config(config)
+
+    paper = load_preset('physical')
+    paper['fab']['iterations'] = 6251
+    with pytest.raises(ValueError, match='6250'):
+        validate_physical_config(paper)
+
+    dev = load_preset('development')
+    dev['fab']['iterations'] = 12500
+    validate_physical_config(dev)

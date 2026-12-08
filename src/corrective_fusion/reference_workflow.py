@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -15,7 +14,6 @@ from scipy.special import logsumexp
 from .runtime import RunError, atomic_json, atomic_npz, json_value, random_stream
 from .sampling import DefensiveReference, ReferenceState
 from .sampling.reference import _mass_info
-from .sampling.rejection import open_uniform
 from .physical.reference import (
     RegionalLaw, finite_sample_functionals, fit_control_coefficients,
     reference_integrands,
@@ -76,33 +74,15 @@ def _sum_mass(value):
     return {"estimate": float(point), "bounds": bounds.tolist(), "shared_unknown": "A_Omega"}
 
 
-def _box_control(domain, boxes):
-    if boxes is None or boxes.get("status") not in ("certified", "analytic", "ok") or boxes.get("bounds") is None:
-        return None, Fraction(0)
-    bounds = np.asarray(boxes["bounds"], dtype=float)
-    if bounds.ndim != 3 or bounds.shape[1:] != (domain.dimension, 2):
-        raise ValueError("合法内盒证书维度不匹配")
+def _mass_bank(base, queries, out, settings, seed, molecule_code, progress):
 
-    bounds = bounds[0]
-    exact_box, exact_domain = Fraction(1), Fraction(1)
-    for (low, high), outer_low, outer_high in zip(bounds, domain.lower, domain.upper):
-        exact_box *= Fraction.from_float(float(high)) - Fraction.from_float(float(low))
-        exact_domain *= Fraction.from_float(float(outer_high)) - Fraction.from_float(float(outer_low))
-    if exact_box <= 0 or exact_box > exact_domain:
-        raise ValueError("严格内盒体积非法")
-    return bounds, exact_box / exact_domain
-
-
-def _mass_bank(base, queries, out, settings, seed, molecule_code, boxes, progress, *, wide):
-
-    name = "wide_mass" if wide else "base_mass"
+    name = "base_mass"
     result_path = out / f"{name}.json"
     if result_path.exists():
         return json.loads(result_path.read_text(encoding="utf-8"))
     n = int(settings.get("reference_constant_points", settings.get("bank_prefixes", [2**18])[0]))
     chunk_size = int(settings.get("reference_chunk_size", 1024))
-    rng = random_stream(seed, molecule_code, 0, "reference_cheap", batch=9001 if wide else 9002)
-    bounds, known_mass = _box_control(base.domain, boxes) if wide else (None, Fraction(0))
+    rng = random_stream(seed, molecule_code, 0, "reference_cheap", batch=9002)
     residuals = []
     for start in range(0, n, chunk_size):
         count = min(chunk_size, n - start)
@@ -114,31 +94,24 @@ def _mass_bank(base, queries, out, settings, seed, molecule_code, boxes, progres
             continue
         progress(f"reference-{name} {start + count}/{n}")
         tick = time.perf_counter()
-        if wide:
-            y = base.lower + (base.upper - base.lower) * open_uniform(rng, (count, base.dimension))
-        else:
-            y = base.sample_pre(count, rng)
+        y = base.sample_pre(count, rng)
         valid = np.asarray(base.domain.valid(y), bool)
-        control = np.zeros(count, bool) if bounds is None else ((y >= bounds[:, 0]) & (y <= bounds[:, 1])).all(axis=1)
-        if np.any(control & ~valid):
-            raise RunError("interior_box_contradicted", "合法内盒证书与几何掩码矛盾")
-        residual = valid.astype(float) - control.astype(float)
+        residual = valid.astype(float)
         sampling_seconds = time.perf_counter() - tick
         atomic_npz(path, y=y, valid=valid, residual=residual,
                    rng_after=np.asarray(json.dumps(rng.bit_generator.state)))
         queries.ledger.record(f"reference/{name}", "reference_constant_sampling", sampling_seconds,
-                              details={"points": count, "wide": wide, "chunk": start, "queries_hf": 0})
+                              details={"points": count, "wide": False, "chunk": start, "queries_hf": 0})
         residuals.append(residual)
     residual = np.concatenate(residuals)
     allocation = float(settings.get("inference", {}).get("constant_delta", 1/360)) / 8
     interval = bounded_mean_interval(residual, 0., 1., allocation)
-    a = float(known_mass)
-    low = float(np.nextafter(float(known_mass + Fraction.from_float(interval.low)), -np.inf))
-    high = float(np.nextafter(float(known_mass + Fraction.from_float(interval.high)), np.inf))
-    estimate = a + float(residual.mean())
+    low = float(np.nextafter(interval.low, -np.inf))
+    high = float(np.nextafter(interval.high, np.inf))
+    estimate = float(residual.mean())
     result = {"estimate": estimate, "bounds": [max(0., low), min(1., high)],
               "status": interval.status if estimate > 0 and low > 0 else "nonpositive_mass_lower_bound",
-              "points": n, "known_control_mass": str(known_mass), "stream": name,
+              "points": n, "known_control_mass": "0", "stream": name,
               "delta": allocation, "purpose": "independent_geometric_mass_no_hf"}
     if estimate <= 0:
         raise RunError("reference_mass_unresolved", f"{name}点质量非正，不能伪造参考密度")
@@ -146,18 +119,18 @@ def _mass_bank(base, queries, out, settings, seed, molecule_code, boxes, progres
     return result
 
 
-def _density_arrays(base, data, adopted, all_states, base_mass, wide_mass, which="point"):
+def _density_arrays(base, data, adopted, all_states, base_mass, which="point"):
     region = data["region"].astype(int)
     index = {s.identifier: j for j, s in enumerate(all_states)}
     if which == "point":
-        base_value, wide_value = base_mass["estimate"], wide_mass["estimate"]
+        base_value = base_mass["estimate"]
         masses = [s.masses for s in all_states]
     else:
 
         endpoint = 1 if which == "lower" else 0
-        base_value, wide_value = base_mass["bounds"][endpoint], wide_mass["bounds"][endpoint]
+        base_value = base_mass["bounds"][endpoint]
         masses = [s.bounds[:, endpoint] for s in all_states]
-    if min(base_value, wide_value, *(float(np.min(x)) for x in masses)) <= 0:
+    if min(base_value, *(float(np.min(x)) for x in masses)) <= 0:
         raise RunError("reference_constant_set_unresolved", "联合质量集合含零，无法形成有限参考密度外包")
     if which != "point":
         q_values = np.empty((len(region), len(all_states)))
@@ -166,14 +139,11 @@ def _density_arrays(base, data, adopted, all_states, base_mass, wide_mass, which
             previous = mp.iv.prec
             try:
                 mp.iv.prec = 128
-                log_volume = sum(mp.iv.log(mp.iv.mpf(float(b))-mp.iv.mpf(float(a)))
-                                 for a, b in zip(base.lower, base.upper))
-                wide_term = mp.iv.mpf(.25)*mp.iv.exp(-log_volume)/mp.iv.mpf(float(wide_value))
                 for row, R in enumerate(region):
                     pre = mp.iv.mpf(float(data["log_pre"][row]))
                     q = [pre-mp.iv.mpf(float(data["tilt"][row, j]))-mp.iv.log(mp.iv.mpf(float(masses[j][R])))
                          for j in range(len(all_states))]
-                    mixture = mp.iv.mpf(.5)*mp.iv.exp(pre)/mp.iv.mpf(float(base_value))+wide_term
+                    mixture = mp.iv.mpf(.75)*mp.iv.exp(pre)/mp.iv.mpf(float(base_value))
                     for state in adopted:
                         j = index[state.identifier]
                         numerator = state.candidate.k if R == 0 else 8-state.candidate.k
@@ -188,8 +158,7 @@ def _density_arrays(base, data, adopted, all_states, base_mass, wide_mass, which
         return r_values, q_values
     log_q = np.column_stack([data["log_pre"] - data["tilt"][:, j] - np.log(mass[region])
                             for j, mass in enumerate(masses)])
-    terms = [math.log(.5) + data["log_pre"] - math.log(base_value),
-             np.full(len(region), math.log(.25) - base.log_volume - math.log(wide_value))]
+    terms = [math.log(.75) + data["log_pre"] - math.log(base_value)]
     for state in adopted:
         j = index[state.identifier]
         quota = state.candidate.k / 8
@@ -198,8 +167,8 @@ def _density_arrays(base, data, adopted, all_states, base_mass, wide_mass, which
     return logsumexp(np.stack(terms), axis=0), log_q
 
 
-def _raw_integrands(base, data, states, adopted, base_mass, wide_mass, log_f_key, which="point", density=None):
-    log_r, log_q = density if density is not None else _density_arrays(base, data, adopted, states, base_mass, wide_mass, which)
+def _raw_integrands(base, data, states, adopted, base_mass, log_f_key, which="point", density=None):
+    log_r, log_q = density if density is not None else _density_arrays(base, data, adopted, states, base_mass, which)
     if which != "point":
         values = np.zeros((len(log_r), 2 + 2*len(states)))
         labels = ["I/0", "I/1"] + [f"K/{s.identifier}/{R}" for s in states for R in (0, 1)]
@@ -413,16 +382,27 @@ def _read_ranges(settings, states, queries, *, use_control=True):
         return value
     if "log_v_bounds" in value and ("control_log_v_bounds" in value or not use_control):
         raw, cheap = [], []
-        for key, target in (("log_v_bounds", raw), ("control_log_v_bounds", cheap)):
-            if not use_control and key == "control_log_v_bounds":
-                continue
-            bounds = np.asarray(value[key], dtype=float)
-            if bounds.shape != (2, 2) or not np.isfinite(bounds).all():
-                raise ValueError("参考log(f/q_pre)范围需要两区域的有限上下界")
-            target.extend([[0, 2 * np.exp(bounds[R, 1])] for R in (0, 1)])
-            for state in states:
-                norm = np.sum(np.abs(state.alpha))
-                target.extend([[0, 2 * np.exp(2 * norm + 2 * bounds[R, 1])] for R in (0, 1)])
+        with _IV_LOCK:
+            old = mp.iv.prec
+            try:
+                mp.iv.prec = 128
+                factor = mp.iv.mpf(4) / mp.iv.mpf(3)
+                for key, target in (("log_v_bounds", raw), ("control_log_v_bounds", cheap)):
+                    if not use_control and key == "control_log_v_bounds":
+                        continue
+                    bounds = np.asarray(value[key], dtype=float)
+                    if bounds.shape != (2, 2) or not np.isfinite(bounds).all():
+                        raise ValueError("参考log(f/q_pre)范围需要两区域的有限上下界")
+                    for R in (0, 1):
+                        upper = factor * mp.iv.exp(mp.iv.mpf(float(bounds[R, 1])))
+                        target.append([0.0, float(np.nextafter(float(upper.b), np.inf))])
+                    for state in states:
+                        norm = sum((abs(mp.iv.mpf(float(x))) for x in state.alpha), mp.iv.mpf(0))
+                        for R in (0, 1):
+                            upper = factor * mp.iv.exp(2 * norm + 2 * mp.iv.mpf(float(bounds[R, 1])))
+                            target.append([0.0, float(np.nextafter(float(upper.b), np.inf))])
+            finally:
+                mp.iv.prec = old
         return {**value, "g": raw, "h": cheap}
     raise ValueError("参考范围需g/h原始积分范围，或HF与control的log(f/q_pre)范围")
 
@@ -991,6 +971,7 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
     if not 2 <= pilot_n <= 256 or not 2 <= n <= M:
         raise ValueError("先导须2–256点，正式参考需M≥n≥2")
     manifest = {"settings": settings, "seed": seed, "molecule_code": molecule_code,
+                "reference_mixture": {"base": 0.75, "adopted": 0.25},
                 "adopted": [_candidate_record(s) for s in adopted],
                 "diagnostics": [_candidate_record(s) for s in diagnostic_states],
                 "diagnostic_unresolved": diagnostic_unresolved,
@@ -1015,14 +996,13 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
     if final_path.exists():
         return json.loads(final_path.read_text(encoding="utf-8"))
     if base_mass is None:
-        base_mass = _mass_bank(base, queries, out, settings, seed, molecule_code, interior_boxes, progress, wide=False)
+        base_mass = _mass_bank(base, queries, out, settings, seed, molecule_code, progress)
     base_mass = _sum_mass(base_mass)
-    wide_mass = _mass_bank(base, queries, out, settings, seed, molecule_code, interior_boxes, progress, wide=True)
-    atomic_json(out / "mass_set.json", {"base": base_mass, "wide": wide_mass,
+    atomic_json(out / "mass_set.json", {"base": base_mass,
                                         "candidates": {s.identifier: s.constant_record for s in all_states}})
     mixture = DefensiveReference(base, [ReferenceState(s.features, s.alpha, s.candidate.k,
                                   np.log(s.masses), s.identifier) for s in adopted],
-                                  math.log(base_mass["estimate"]), math.log(wide_mass["estimate"]))
+                                  math.log(base_mass["estimate"]))
     chunk_size = int(settings.get("reference_chunk_size", 1024))
     max_proposals = settings.get("max_rejection_proposals")
     pilot_rng = random_stream(seed, molecule_code, 0, "reference_pilot")
@@ -1035,15 +1015,15 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
     pilot_failure = json.loads(pilot_failure_file.read_text(encoding="utf-8")) if pilot_failure_file.exists() else None
     effective_mode = "importance" if requested_mode == "importance" or pilot_failure is not None else "nested_control_variate"
     use_control = effective_mode == "nested_control_variate"
-    pilot_g, labels = _raw_integrands(base, pilot, all_states, adopted, base_mass, wide_mass, "hf_log_f")
-    pilot_h = _raw_integrands(base, pilot, all_states, adopted, base_mass, wide_mass, "control_log_f")[0] if use_control else None
+    pilot_g, labels = _raw_integrands(base, pilot, all_states, adopted, base_mass, "hf_log_f")
+    pilot_h = _raw_integrands(base, pilot, all_states, adopted, base_mass, "control_log_f")[0] if use_control else None
     frozen_path = out / "frozen_pilot.json"
     raw_b = fit_control_coefficients(pilot_g, pilot_h) if use_control else np.zeros(len(labels))
     frozen = _freeze_laplace(pilot_g, settings, adopted)
     specs = _kernel_specifications(adopted, frozen)
     total_components, component_upper_bound = _component_budget(settings, len(adopted),
         len(diagnostic_states)+len(diagnostic_unresolved), frozen, len(labels)+len(specs))
-    pilot_density = _density_arrays(base, pilot, adopted, all_states, base_mass, wide_mass)
+    pilot_density = _density_arrays(base, pilot, adopted, all_states, base_mass)
     indices = {s.identifier: j for j, s in enumerate(all_states)}
     state_lookup = {s.identifier: s for s in all_states}
     kernel_b = []
@@ -1070,8 +1050,8 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
     main_failure_file = out / "main/control_failure.json"
     main_failure = json.loads(main_failure_file.read_text(encoding="utf-8")) if main_failure_file.exists() else None
     use_control = use_control and main_failure is None
-    g, labels_check = _raw_integrands(base, hf, all_states, adopted, base_mass, wide_mass, "hf_log_f")
-    h = _raw_integrands(base, cheap, all_states, adopted, base_mass, wide_mass, "control_log_f")[0] if use_control else None
+    g, labels_check = _raw_integrands(base, hf, all_states, adopted, base_mass, "hf_log_f")
+    h = _raw_integrands(base, cheap, all_states, adopted, base_mass, "control_log_f")[0] if use_control else None
     if labels_check != labels:
         raise RunError("reference_components_changed", "参考开始后标量组件发生变化")
     estimates, variances = zip(*[_point_control(g[:, j], h[:, j] if h is not None else None, raw_b[j]) for j in range(len(labels))])
@@ -1087,21 +1067,21 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
     errors.extend(range_issues)
     if main_failure is not None:
         errors.append("main_control_failed_cv_protocol_unresolved_direct_diagnostic_only")
-    density_hf = _density_arrays(base, hf, adopted, all_states, base_mass, wide_mass)
-    density_cheap = _density_arrays(base, cheap, adopted, all_states, base_mass, wide_mass)
+    density_hf = _density_arrays(base, hf, adopted, all_states, base_mass)
+    density_cheap = _density_arrays(base, cheap, adopted, all_states, base_mass)
     density_bounds = None
     if not range_issues:
         try:
-            density_bounds = {key: (_density_arrays(base, data, adopted, all_states, base_mass, wide_mass, "lower"),
-                                    _density_arrays(base, data, adopted, all_states, base_mass, wide_mass, "upper"))
+            density_bounds = {key: (_density_arrays(base, data, adopted, all_states, base_mass, "lower"),
+                                    _density_arrays(base, data, adopted, all_states, base_mass, "upper"))
                               for key, data in (("hf", hf), ("cheap", cheap))}
         except RunError as error:
             errors.append(str(error))
     if not range_issues and density_bounds is not None:
-        gl, _ = _raw_integrands(base, hf, all_states, adopted, base_mass, wide_mass, "hf_log_f", "upper", density_bounds["hf"][1])
-        gu, _ = _raw_integrands(base, hf, all_states, adopted, base_mass, wide_mass, "hf_log_f", "lower", density_bounds["hf"][0])
-        hl = _raw_integrands(base, cheap, all_states, adopted, base_mass, wide_mass, "control_log_f", "upper", density_bounds["cheap"][1])[0] if use_control else None
-        hu = _raw_integrands(base, cheap, all_states, adopted, base_mass, wide_mass, "control_log_f", "lower", density_bounds["cheap"][0])[0] if use_control else None
+        gl, _ = _raw_integrands(base, hf, all_states, adopted, base_mass, "hf_log_f", "upper", density_bounds["hf"][1])
+        gu, _ = _raw_integrands(base, hf, all_states, adopted, base_mass, "hf_log_f", "lower", density_bounds["hf"][0])
+        hl = _raw_integrands(base, cheap, all_states, adopted, base_mass, "control_log_f", "upper", density_bounds["cheap"][1])[0] if use_control else None
+        hu = _raw_integrands(base, cheap, all_states, adopted, base_mass, "control_log_f", "lower", density_bounds["cheap"][0])[0] if use_control else None
         gr = np.asarray(ranges["g"], float)
         hr = np.asarray(ranges["h"], float) if use_control else None
         if gr.shape != (len(labels), 2) or (use_control and hr.shape != gr.shape):
@@ -1208,7 +1188,7 @@ def _run_reference(base, states, queries, out, settings, seed, *, molecule_code=
               "pilot_control_failure": pilot_failure, "main_control_failure": main_failure,
               "direct_diagnostic_intervals": direct_diagnostic_intervals,
               "fixed_coefficient_protocol_completed": main_failure is None,
-              "pilot_hf": pilot_n, "pilot_reused": False, "density_constants": {"base": base_mass, "wide": wide_mass},
+              "pilot_hf": pilot_n, "pilot_reused": False, "density_constants": {"base": base_mass},
               "precision": precision,
               "total_components": total_components, "allocation_per_bound": allocation,
               "global_component_upper_bound": component_upper_bound,

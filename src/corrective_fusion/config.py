@@ -110,8 +110,11 @@ def validate_physical_config(config):
             raise ValueError("论文与分子开发流程固定300 K、RT=0.59616 kcal/mol")
         if config.get("fab", {}).get("batch_size") != 1024 or config.get("fab", {}).get("warmup") != 1000:
             raise ValueError("正式FAB固定batch1024与warmup1000；缩样本须明确标为工程示例")
-        if not isinstance(config.get("fab", {}).get("iterations"), int) or not 1 <= config["fab"]["iterations"] <= 50000:
-            raise ValueError("FAB采样迭代数须在1至50000之间，符合已冻结的训练配置")
+        max_iterations = 6250 if config.get("mode") == "paper" else 50000
+        if not isinstance(config.get("fab", {}).get("iterations"), int) or not 1 <= config["fab"]["iterations"] <= max_iterations:
+            if config.get("mode") == "paper":
+                raise ValueError("正式FAB外层采样迭代数须在1至6250之间（对应至多50000次重放优化更新），符合已冻结的训练配置")
+            raise ValueError("开发FAB外层采样迭代数须在1至50000之间")
     variants = p.get("ablation_variants", [])
     expected_variants = {"difference_zero", "same_family", "cross_family", "energy", "equal_energy", "stacking"}
     if variants and (len(variants) != len(expected_variants) or set(variants) != expected_variants):

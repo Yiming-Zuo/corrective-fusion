@@ -84,7 +84,7 @@
   },
   "fab": {
     "batch_size": 1024,
-    "iterations": 50000,
+    "iterations": 6250,
     "learning_rate": 0.0005,
     "warmup": 1000,
     "intermediate_distributions": 8,

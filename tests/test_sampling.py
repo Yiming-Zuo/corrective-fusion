@@ -174,20 +174,31 @@ def test_defensive_reference_density_and_joint_mass_propagation():
     base = FrozenBase(flow(), BoxDomain())
     state = ReferenceState(lambda y: np.empty((len(y), 0)), np.empty(0), 4,
                            np.log([.5, .5]), "base-with-equal-quota")
-    reference = ReferenceMixture(base, [state], wide_mass={"estimate": 1.0, "bounds": [.99, 1]},
-                                  base_mass={"estimate": 1.0, "bounds": [.98, 1]})
+    reference = ReferenceMixture(base, [state], base_mass={"estimate": 1.0, "bounds": [.98, 1]})
     sample = reference.sample(500, np.random.default_rng(32), chunk_size=128)
     assert len(np.unique(sample.ids)) == 500
     assert len(sample.y) == 500
-    expected = np.logaddexp(math.log(.75) + base.log_pre(sample.y),
-                            math.log(.25) - base.log_volume)
-    assert np.allclose(reference.log_prob(sample.y), expected)
+    assert all("wide_proposals" not in row for row in sample.counters["components"])
+    assert np.allclose(reference.log_prob(sample.y), base.log_pre(sample.y))
     low, high = reference.log_prob_interval(sample.y)
     assert np.all(low <= reference.log_prob(sample.y))
     assert np.all(high >= reference.log_prob(sample.y))
-    changed = reference.log_prob_joint(sample.y, base_mass=.98, wide_mass=.99, state_masses=[[.5, .5]])
+    changed = reference.log_prob_joint(sample.y, base_mass=.98, state_masses=[[.5, .5]])
     assert np.all(changed >= reference.log_prob(sample.y))
     assert sample.counters["pre_proposals"] >= 500
+
+    tilted = ReferenceState(lambda y: np.cos(y[:, :1]), np.array([.4]), 3,
+                            np.log([.45, .55]), "tilted-state")
+    mixed = ReferenceMixture(base, [tilted], base_mass={"estimate": .95, "bounds": [.9, 1.0]})
+    sample_t = mixed.sample(200, np.random.default_rng(33), chunk_size=128)
+    expected_t = np.logaddexp.reduce(np.stack([
+        math.log(.75) + base.log_pre(sample_t.y) - math.log(.95),
+        math.log(.25 * (3 / 8)) + base.log_regional(sample_t.y, tilted.features_fn, tilted.alpha, 0, math.log(.45)),
+        math.log(.25 * (5 / 8)) + base.log_regional(sample_t.y, tilted.features_fn, tilted.alpha, 1, math.log(.55)),
+    ]), axis=0)
+    assert np.allclose(mixed.log_prob(sample_t.y), expected_t)
+    t_low, t_high = mixed.log_prob_interval(sample_t.y)
+    assert np.all(t_low <= mixed.log_prob(sample_t.y)) and np.all(t_high >= mixed.log_prob(sample_t.y))
 
 
 def test_cached_source_requests_are_charged_to_each_deployment():

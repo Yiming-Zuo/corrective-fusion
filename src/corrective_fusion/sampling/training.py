@@ -19,7 +19,7 @@ def atomic_torch_save(payload, path):
 @dataclass(frozen=True)
 class FABConfig:
     batch_size: int = 1024
-    iterations: int = 50000
+    iterations: int = 6250
     learning_rate: float = 5e-4
     warmup: int = 1000
     intermediate_distributions: int = 8
