@@ -159,6 +159,12 @@
       4096
     ],
     "reference_hf": 512,
+    "reference_hf_prefixes": [
+      512,
+      1024,
+      1536,
+      2048
+    ],
     "reference_pilot": 256,
     "reference_cheap": 262144,
     "reference_mode": "nested_control_variate",

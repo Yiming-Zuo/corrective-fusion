@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
 
-from corrective_fusion.config import load_config, load_preset, preflight, resolve_path, validate_physical_config
+from corrective_fusion.config import (effective_hf_config, load_config, load_preset, preflight,
+                                      resolve_path, validate_physical_config)
 from corrective_fusion.mechanism.config import validate_mechanism_config
 from corrective_fusion.mechanism.data import _save_dataset, training_jobs
 from corrective_fusion.mechanism.workflow import validate_label_identity
@@ -141,13 +143,49 @@ def test_fab_default_iterations_align_with_50000_replay_updates():
         config = load_preset(name)
         assert config['fab']['iterations'] == 6250
         assert config['fab']['iterations'] * config['fab']['replay_updates'] == 50000
+        assert config['physical']['reference_hf_prefixes'] == [512, 1024, 1536, 2048]
         validate_physical_config(config)
 
-    paper = load_preset('physical')
-    paper['fab']['iterations'] = 6251
-    with pytest.raises(ValueError, match='6250'):
-        validate_physical_config(paper)
+    for bad_iters in (5000, 6251):
+        paper = load_preset('physical')
+        paper['fab']['iterations'] = bad_iters
+        with pytest.raises(ValueError, match='6250'):
+            validate_physical_config(paper)
+
+    paper_bad_prefixes = load_preset('physical')
+    paper_bad_prefixes['physical']['reference_hf_prefixes'] = [512]
+    with pytest.raises(ValueError, match='reference_hf_prefixes'):
+        validate_physical_config(paper_bad_prefixes)
 
     dev = load_preset('development')
     dev['fab']['iterations'] = 12500
+    dev['physical']['reference_hf_prefixes'] = [512, 1024]
     validate_physical_config(dev)
+
+
+def test_gpu4pyscf_hf_config_validation_and_preflight():
+    config = load_preset('physical')
+    config['hf'] = {
+        'backend': 'gpu4pyscf',
+        'python': sys.executable,
+        'version': '2.15.1',
+        'workers': 8,
+        'threads': 1,
+        'memory_gib': 8,
+        'timeout_seconds': 7200,
+        'auxbasis': 'def2-universal-jkfit',
+        'tight': False,
+    }
+    config['molecules'][0]['hf'] = {'workers': 4}
+    validate_physical_config(config)
+    eff_first = effective_hf_config(config, config['molecules'][0]['id'])
+    eff_second = effective_hf_config(config, config['molecules'][1]['id'])
+    assert eff_first['backend'] == 'gpu4pyscf' and eff_first['workers'] == 4
+    assert eff_second['backend'] == 'gpu4pyscf' and eff_second['workers'] == 8
+    report = preflight(config)
+    assert any(item['input'] == 'GPU4PySCF Python' for item in report['found'])
+
+    bad = load_preset('physical')
+    bad['hf']['backend'] = 'unknown'
+    with pytest.raises(ValueError, match='未知 DFT 后端'):
+        validate_physical_config(bad)

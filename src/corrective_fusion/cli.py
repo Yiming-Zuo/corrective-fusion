@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from .config import load_config, preflight, resolve_path, validate_physical_config
+from .config import effective_hf_config, load_config, preflight, resolve_path, validate_physical_config
 from .runtime import atomic_json, json_value
 from .molecules import molecule_id, molecule_label, MOLECULE_CHOICES
 
@@ -119,8 +119,8 @@ def physical_run(config, output, molecule=None, resume=False):
         molecule = molecule_id(molecule)
     validate_physical_config(config)
     import torch
+    from .backends import build_hf_backend
     from .backends.coordinates import MolecularDomain
-    from .backends.psi4 import Psi4Energy
     from .backends.xtb import GFN2Energy
     from .physical_workflow import PhysicalWorkflow
     from .sampling import BoxSplineFlow
@@ -134,12 +134,9 @@ def physical_run(config, output, molecule=None, resume=False):
         atomic_json(binding, config)
     panel_path = output / "panel-results.json"
     results = json.loads(panel_path.read_text(encoding="utf-8")) if panel_path.exists() else {}
-    executed = False
-    for entry in config["molecules"]:
+
+    def _build_molecule_workflow(entry, *, resume_flag):
         name = entry["id"]
-        if molecule is not None and name != molecule:
-            continue
-        executed = True
         startup_started = time.perf_counter()
         domain = MolecularDomain.from_json(resolve_path(config, entry["domain"]))
         from .backends.prepare import validate_frozen_identity
@@ -152,9 +149,9 @@ def physical_run(config, output, molecule=None, resume=False):
         if flow_report.get("flow_artifact") != flow.artifact_identity():
             raise ValueError("公共flow文件与冻结报告绑定的实际参数不一致")
         root = Path(output) / name
-        hf_config = dict(config["hf"])
+        hf_config = effective_hf_config(config, name)
         hf_config["python"] = str(resolve_path(config, hf_config["python"]))
-        hf = Psi4Energy(domain, hf_config, root / "hf")
+        hf = build_hf_backend(domain, hf_config, root / "hf")
         control = (None if config["physical"]["reference_mode"] == "importance" else
             GFN2Energy(str(resolve_path(config, config["xtb"]["executable"])), domain.atomic_numbers,
                 root / "gfn2", threads=config["xtb"].get("threads", 1), workers=config["xtb"].get("workers", 1)))
@@ -166,15 +163,35 @@ def physical_run(config, output, molecule=None, resume=False):
         setup_report = dict(flow_report)
         setup_report["cold_start_wall_seconds"] = flow_report["process_seconds"] + sum(row["seconds"] for row in startups)
         setup_report["physical_startups"] = startups
-        workflow = PhysicalWorkflow(config, root, name, domain, flow, sources.sources, hf, control,
-            setup_report=setup_report, resume=resume, progress=progress)
+        return PhysicalWorkflow(config, root, name, domain, flow, sources.sources, hf, control,
+            setup_report=setup_report, resume=resume_flag, progress=progress)
+
+    executed = False
+    entries_by_id = {entry["id"]: entry for entry in config["molecules"]}
+    for entry in config["molecules"]:
+        name = entry["id"]
+        if molecule is not None and name != molecule:
+            continue
+        executed = True
+        workflow = _build_molecule_workflow(entry, resume_flag=resume)
         results[name] = workflow.run()
         atomic_json(panel_path, results)
     if not executed:
         raise ValueError("没有匹配的固定面板分子")
     atomic_json(panel_path, results)
-    from .panel_workflow import evaluate_panel
+    from .panel_workflow import evaluate_panel, reference_extension_candidates
     inference = evaluate_panel(results, config)
+    if molecule is None:
+        raw_prefixes = config["physical"].get("reference_hf_prefixes") or [config["physical"]["reference_hf"]]
+        for _ in range(max(0, len(raw_prefixes) - 1)):
+            candidates = reference_extension_candidates(results, inference, config)
+            if not candidates:
+                break
+            for name, next_n in candidates.items():
+                workflow = _build_molecule_workflow(entries_by_id[name], resume_flag=True)
+                results[name] = workflow.extend_reference(next_n)
+                atomic_json(panel_path, results)
+            inference = evaluate_panel(results, config)
     atomic_json(output / "panel-inference.json", inference)
     return {"molecules": {m: row["status"] for m, row in results.items()}, "result": str(panel_path),
             "molecule_labels": {m: molecule_label(m) for m in results},

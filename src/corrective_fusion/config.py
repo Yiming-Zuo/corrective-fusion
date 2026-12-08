@@ -56,6 +56,35 @@ def resolve_path(config, value):
     return path.resolve() if path.is_absolute() else (Path(config["project_root"]) / path).resolve()
 
 
+def effective_hf_config(config, molecule=None):
+    base = dict(config.get("hf") or {})
+    if molecule is not None:
+        for entry in config.get("molecules", []):
+            if isinstance(entry, dict) and entry.get("id") == molecule and isinstance(entry.get("hf"), dict):
+                base.update(entry["hf"])
+                break
+    base.setdefault("backend", "psi4")
+    return base
+
+
+def _validate_hf_config(hf_cfg, *, require_fields=True):
+    backend = hf_cfg.get("backend", "psi4")
+    if backend not in {"psi4", "gpu4pyscf"}:
+        raise ValueError(f"未知 DFT 后端：{backend}")
+    if not require_fields:
+        return
+    if not isinstance(hf_cfg.get("python"), str) or not hf_cfg["python"].strip():
+        raise ValueError("DFT 后端配置缺少有效 python 解释器路径")
+    if not isinstance(hf_cfg.get("version"), str) or not hf_cfg["version"].strip():
+        raise ValueError("DFT 后端配置缺少锁定版本号")
+    for field in ("workers", "threads", "memory_gib", "timeout_seconds"):
+        value = hf_cfg.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"DFT 后端配置 {field} 必须为正数")
+    if not isinstance(hf_cfg.get("tight", False), bool):
+        raise ValueError("DFT 后端配置 tight 必须为布尔值")
+
+
 def validate_physical_config(config):
     p = config["physical"]
     for entry in config.get("molecules", []):
@@ -70,6 +99,20 @@ def validate_physical_config(config):
         raise ValueError("C/V须支持两区四折，生产点数须支持每八点的冻结配额")
     if p["dictionary_points"] < 128 or p["reference_hf"] > p["reference_cheap"]:
         raise ValueError("字典至少128点且嵌套参考必须M≥n")
+    if p.get("reference_hf_prefixes") is not None:
+        prefixes = p["reference_hf_prefixes"]
+        if (not isinstance(prefixes, list) or not prefixes
+                or any(not isinstance(v, int) or isinstance(v, bool) or v < 2 for v in prefixes)
+                or any(b <= a for a, b in zip(prefixes, prefixes[1:]))
+                or prefixes[0] != p["reference_hf"] or prefixes[-1] > p["reference_cheap"]):
+            raise ValueError("reference_hf_prefixes须为以reference_hf起始、严格递增且不超过reference_cheap的整数序列")
+    if config.get("mode") != "controlled_engineering_fixture" or "hf" in config:
+        _validate_hf_config(effective_hf_config(config),
+                            require_fields=config.get("mode") != "controlled_engineering_fixture")
+        for entry in config.get("molecules", []):
+            if isinstance(entry, dict) and "hf" in entry:
+                _validate_hf_config(effective_hf_config(config, entry["id"]),
+                                    require_fields=config.get("mode") != "controlled_engineering_fixture")
     if p["rbf_centers"] != 128:
         raise ValueError("活动稿要求全部128 RBF；工程示例也不降维")
     exact = {
@@ -110,11 +153,16 @@ def validate_physical_config(config):
             raise ValueError("论文与分子开发流程固定300 K、RT=0.59616 kcal/mol")
         if config.get("fab", {}).get("batch_size") != 1024 or config.get("fab", {}).get("warmup") != 1000:
             raise ValueError("正式FAB固定batch1024与warmup1000；缩样本须明确标为工程示例")
-        max_iterations = 6250 if config.get("mode") == "paper" else 50000
-        if not isinstance(config.get("fab", {}).get("iterations"), int) or not 1 <= config["fab"]["iterations"] <= max_iterations:
-            if config.get("mode") == "paper":
-                raise ValueError("正式FAB外层采样迭代数须在1至6250之间（对应至多50000次重放优化更新），符合已冻结的训练配置")
-            raise ValueError("开发FAB外层采样迭代数须在1至50000之间")
+        if config.get("mode") == "paper":
+            if (not isinstance(config.get("fab", {}).get("iterations"), int)
+                    or isinstance(config.get("fab", {}).get("iterations"), bool)
+                    or config["fab"]["iterations"] != 6250):
+                raise ValueError("正式FAB外层采样迭代数固定为6250（对应50000次重放优化更新），符合已冻结的训练配置")
+        else:
+            if (not isinstance(config.get("fab", {}).get("iterations"), int)
+                    or isinstance(config.get("fab", {}).get("iterations"), bool)
+                    or not 1 <= config["fab"]["iterations"] <= 50000):
+                raise ValueError("开发FAB外层采样迭代数须在1至50000之间")
     variants = p.get("ablation_variants", [])
     expected_variants = {"difference_zero", "same_family", "cross_family", "energy", "equal_energy", "stacking"}
     if variants and (len(variants) != len(expected_variants) or set(variants) != expected_variants):
@@ -122,6 +170,7 @@ def validate_physical_config(config):
     if config.get("mode") == "paper":
         sizes = {"groups": 5, "production_batches": 4, "calibration": 256, "validation": 512,
                  "production": 512, "dictionary_points": 4096, "reference_hf": 512,
+                 "reference_hf_prefixes": [512, 1024, 1536, 2048],
                  "reference_pilot": 256, "reference_cheap": 2 ** 18,
                  "bank_prefixes": [2 ** i for i in range(18, 23)]}
         for field, expected in sizes.items():
@@ -159,7 +208,18 @@ def preflight(config, *, include_flows=True):
             for name, entry in config["sources"].items():
                 for i, path in enumerate(entry.get("paths", [entry.get("path")])):
                     check(f"source.{name}.{i}", path)
-            check("Psi4 Python", config["hf"]["python"])
+            seen_hf = set()
+            for mol_id in [None, *(m["id"] for m in config.get("molecules", []) if isinstance(m, dict) and "hf" in m)]:
+                hf_cfg = effective_hf_config(config, mol_id)
+                backend = hf_cfg.get("backend", "psi4")
+                key = (backend, hf_cfg.get("python"))
+                if key in seen_hf:
+                    continue
+                seen_hf.add(key)
+                label = "GPU4PySCF Python" if backend == "gpu4pyscf" else "Psi4 Python"
+                if mol_id is not None:
+                    label = f"{mol_id} {label}"
+                check(label, hf_cfg.get("python"))
             if config["physical"]["reference_mode"] == "nested_control_variate":
                 check("xTB executable", config["xtb"]["executable"])
         for name in ("range_certificate", "regional_law_certificate", "reference_ranges", "runtime_certificate", "constant_contribution_certificate"):

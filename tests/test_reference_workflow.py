@@ -154,6 +154,7 @@ def test_reference_range_branch_keeps_valid_but_imprecise_result_unresolved(tmp_
         "certificate_id": "analytic-fixture-range", "provenance": "解析三角/平方能量界、J界和0.75*qpre>=.015/volume",
         "domain": system.domain.record, "flow_artifact": base.flow.artifact_identity(),
         "target_identity": queries.target_identity,
+        "reference_mixture": {"base": 0.75, "adopted": 0.25},
         "energy_anchor_kcal_mol": queries.anchor["hf_kcal_mol"],
         "control_energy_anchor_kcal_mol": queries.anchor["control_kcal_mol"],
         "labels": ["I/0", "I/1", "K/g0/ss/0", "K/g0/ss/1"],
@@ -277,6 +278,18 @@ def test_reference_incompatible_variance_and_hf_identity_are_not_silently_repair
               "energy_anchor_kcal_mol": queries.anchor["hf_kcal_mol"], "log_v_bounds": [[0., 1.], [0., 1.]]}
     issues = _range_identity_issues(ranges, base, queries, ["I/0", "I/1"], use_control=False)
     assert "reference_range_identity_mismatch:target_identity" in issues
+    assert "reference_range_identity_mismatch:reference_mixture" not in issues
+    direct_base = {"domain": base.domain.record, "flow_artifact": base.flow.artifact_identity(),
+                   "target_identity": queries.target_identity,
+                   "energy_anchor_kcal_mol": queries.anchor["hf_kcal_mol"],
+                   "labels": ["I/0", "I/1"], "g": [[0., 1.], [0., 1.]]}
+    assert "reference_range_identity_mismatch:reference_mixture" in _range_identity_issues(
+        direct_base, base, queries, ["I/0", "I/1"], use_control=False)
+    old_mix = dict(direct_base, reference_mixture={"base": 0.5, "adopted": 0.25, "wide": 0.25})
+    assert "reference_range_identity_mismatch:reference_mixture" in _range_identity_issues(
+        old_mix, base, queries, ["I/0", "I/1"], use_control=False)
+    new_mix = dict(direct_base, reference_mixture={"base": 0.75, "adopted": 0.25})
+    assert _range_identity_issues(new_mix, base, queries, ["I/0", "I/1"], use_control=False) == []
     ledger.close()
 
 
@@ -336,3 +349,123 @@ def test_cached_reference_can_gain_free_energy_risk_without_new_queries():
     assert np.isclose(enriched["stratified_risks"]["g0/ss"]["free_energy"]["point"], .4*.9**2)
     with pytest.raises(ValueError, match="整数"):
         enrich_reference_risks(reference, {"g0/ss": 4.5}, .9)
+
+
+def test_sequential_reference_prefixes_split_error_budget_and_extend_in_place(tmp_path, monkeypatch):
+    import corrective_fusion.reference_workflow as ref_mod
+    from corrective_fusion.panel_workflow import reference_extension_candidates
+
+    # Case 1: missing range certificate stops immediately at look 1 without wasting extra HF calls
+    case1_dir = tmp_path / "case1"
+    case1_dir.mkdir()
+    system, base, ledger, queries, state, settings = fixture(case1_dir)
+    settings.update(reference_hf=8, reference_hf_prefixes=[8, 16, 24, 32],
+                    reference_cheap=64, reference_chunk_size=16)
+    res_missing = run_reference(base, [state], queries, case1_dir / "ref", settings, 815, base_mass=state["constant"])
+    assert res_missing["n_hf"] == 8
+    assert res_missing["planned_looks"] == 4
+    assert res_missing["selected_look"] == 1
+    assert res_missing["stopping_reason"] == "missing_or_invalid_range_certificate"
+    assert np.isclose(res_missing["allocation_per_bound"], (1 / 360) / (4 * 3 * res_missing["total_components"]))
+    assert queries.usage["hf_requests"] == 1 + 8 + 8
+    assert queries.usage["control_requests"] == 8 + 64
+    ledger.close()
+
+    # Case 2: valid direct g/h range certificate sequentially extends 8 -> 16 -> 24 -> 32 in place
+    case2_dir = tmp_path / "case2"
+    case2_dir.mkdir()
+    system2, base2, ledger2, queries2, state2, settings2 = fixture(case2_dir)
+    queries2.control_values(system2.domain.reference_y[None], role="control_anchor_test")
+    cert = system2.certificates()
+    fmax = np.exp(cert["log_f_bounds"]["global"][1] + queries2.anchor["hf_kcal_mol"] / queries2.rt)
+    hmax = np.exp(cert["log_jacobian_bounds"][1] + np.abs(system2.source_coefficients[3]).sum()
+                  + queries2.anchor["control_kcal_mol"] / queries2.rt)
+    scale = np.nextafter(200.0 / 3.0, np.inf)
+    gu = scale * np.exp(base2.log_volume) * fmax
+    hu = scale * np.exp(base2.log_volume) * hmax
+    ranges_cfg = {
+        "certificate_id": "analytic-seq-range",
+        "provenance": "解析界与0.75*q0+0.25*qbar下界",
+        "domain": system2.domain.record, "flow_artifact": base2.flow.artifact_identity(),
+        "target_identity": queries2.target_identity,
+        "reference_mixture": {"base": 0.75, "adopted": 0.25},
+        "energy_anchor_kcal_mol": queries2.anchor["hf_kcal_mol"],
+        "control_energy_anchor_kcal_mol": queries2.anchor["control_kcal_mol"],
+        "labels": ["I/0", "I/1", "K/g0/ss/0", "K/g0/ss/1"],
+        "g": [[0, gu], [0, gu], [0, (4 / 3) * gu * gu], [0, (4 / 3) * gu * gu]],
+        "h": [[0, hu], [0, hu], [0, (4 / 3) * hu * hu], [0, (4 / 3) * hu * hu]],
+    }
+    settings2.update(
+        reference_hf=8, reference_hf_prefixes=[8, 16, 24, 32],
+        reference_cheap=64, reference_chunk_size=16,
+        reference_ranges=ranges_cfg,
+    )
+    out2 = case2_dir / "ref"
+    res_seq = run_reference(base2, [state2], queries2, out2, settings2, 815, base_mass=state2["constant"])
+    assert res_seq["n_hf"] == 32
+    assert res_seq["planned_looks"] == 4
+    assert res_seq["selected_look"] == 4
+    assert res_seq["stopping_reason"] == "max_planned_looks_exhausted"
+    assert [row["n_hf"] for row in res_seq["look_history"]] == [8, 16, 24, 32]
+    assert np.isclose(res_seq["allocation_per_bound"], (1 / 360) / (4 * 3 * res_seq["total_components"]))
+    assert queries2.usage["hf_requests"] == 1 + 8 + 32
+    assert queries2.usage["control_requests"] == 1 + 8 + 64
+    usage_after = dict(queries2.usage)
+    again = run_reference(base2, [state2], queries2, out2, settings2, 815, base_mass=state2["constant"])
+    assert again == res_seq and queries2.usage == usage_after
+    ledger2.close()
+
+    # Case 3: early precision stop at look 1, then in-place min_hf_points=16 continuation reusing prefix & cheap pool
+    case3_dir = tmp_path / "case3"
+    case3_dir.mkdir()
+    system3, base3, ledger3, queries3, state3, settings3 = fixture(case3_dir)
+    queries3.control_values(system3.domain.reference_y[None], role="control_anchor_test")
+    ranges_cfg3 = dict(
+        ranges_cfg,
+        domain=system3.domain.record, flow_artifact=base3.flow.artifact_identity(),
+        target_identity=queries3.target_identity,
+        energy_anchor_kcal_mol=queries3.anchor["hf_kcal_mol"],
+        control_energy_anchor_kcal_mol=queries3.anchor["control_kcal_mol"],
+    )
+    settings3.update(
+        reference_hf=8, reference_hf_prefixes=[8, 16, 24, 32],
+        reference_cheap=64, reference_chunk_size=16,
+        reference_ranges=ranges_cfg3,
+    )
+    monkeypatch.setattr(ref_mod, "_reference_precision", lambda *a, **kw: {
+        "status": "ok", "fallback_passed": True, "checks": {}, "population_interval": {"low": 0.49, "high": 0.51},
+    })
+    monkeypatch.setattr(ref_mod, "_auxiliary_bounds", lambda states, *a, **kw: {
+        s.identifier: {"16": {"population_mse": Interval(0.0, 1e-6), "free_energy_bias": Interval(-1e-3, 1e-3), "status": "ok"}}
+        for s in states
+    })
+    out3 = case3_dir / "ref"
+    look1 = run_reference(base3, [state3], queries3, out3, settings3, 815, base_mass=state3["constant"])
+    assert look1["n_hf"] == 8 and look1["selected_look"] == 1 and look1["stopping_reason"] == "precision_met"
+    assert queries3.usage["hf_requests"] == 1 + 8 + 8
+    assert queries3.usage["control_requests"] == 1 + 8 + 64
+    chunk0_before = np.load(out3 / "main/chunk-000000000.npz")["y"].copy()
+    look2 = run_reference(base3, [state3], queries3, out3, settings3, 815, base_mass=state3["constant"], min_hf_points=16)
+    assert look2["n_hf"] == 16 and look2["selected_look"] == 2 and look2["stopping_reason"] == "precision_met"
+    assert [row["n_hf"] for row in look2["look_history"]] == [8, 16]
+    assert queries3.usage["hf_requests"] == 1 + 8 + 16
+    assert queries3.usage["control_requests"] == 1 + 8 + 64
+    assert np.array_equal(np.load(out3 / "main/chunk-000000000.npz")["y"], chunk0_before)
+    ledger3.close()
+
+    # Case 4: panel-level extension candidate selection respects stopping & error guards
+    panel_cfg = {"molecules": ["F1", "F2", "F3", "F4"],
+                 "physical": {"reference_hf": 512, "reference_hf_prefixes": [512, 1024, 1536, 2048]}}
+    panel_results = {
+        "F1": {"reference": {"n_hf": 512, "issues": [], "precision": {"status": "ok"}, "main_control_failure": None}},
+        "F2": {"reference": {"n_hf": 1024, "issues": ["missing_reference_range_certificate"], "precision": {"status": "unresolved"}, "main_control_failure": None}},
+        "F3": {"reference": {"n_hf": 2048, "issues": [], "precision": {"status": "unresolved"}, "main_control_failure": None}},
+        "F4": {"reference": {"n_hf": 512, "issues": [], "precision": {"status": "incompatible"}, "main_control_failure": None}},
+    }
+    undecided_inf = {"gates": {"risk_ratio": {"status": "undecided"}}, "precision_confirmed": False}
+    assert reference_extension_candidates(panel_results, undecided_inf, panel_cfg) == {"F1": 1024}
+    decided_inf = {"gates": {"risk_ratio": {"status": "pass"}, "mse512_ratio": {"status": "pass"},
+                             "population_mse_star": {"ss": {"status": "pass"}, "mv": {"status": "pass"}},
+                             "free_energy_bias_star": {"ss": {"status": "pass"}, "mv": {"status": "pass"}},
+                             "equal_precision_cost": {"status": "pass"}}, "precision_confirmed": True}
+    assert reference_extension_candidates(panel_results, decided_inf, panel_cfg) == {}

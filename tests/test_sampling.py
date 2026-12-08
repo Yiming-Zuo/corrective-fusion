@@ -370,8 +370,13 @@ def test_fab_ais_deduplicates_to_exact_33_target_calls_with_identical_weights():
 
 
 def test_dual_region_warmstart_preserves_domain_and_populates_both_regions():
+    import inspect
     from corrective_fusion.backends.coordinates import MolecularDomain, build_zmatrix
     from corrective_fusion.sampling import warmstart_flow_on_domain
+
+    sig = inspect.signature(warmstart_flow_on_domain)
+    assert sig.parameters["target_legal_rate"].default == 0.50
+    assert sig.parameters["min_region_rate"].default == 0.10
 
     xyz = np.array([[-.3, .92, 0.], [0., 0., 0.], [1.45, 0., 0.], [1.75, -.5, .77]])
     bonds = [[0, 1, 1], [1, 2, 1], [2, 3, 1]]
@@ -400,3 +405,6 @@ def test_dual_region_warmstart_preserves_domain_and_populates_both_regions():
     assert ws["status"] == "completed"
     assert ws["post_legal_fraction"] >= 0.5
     assert ws["post_region_counts"][0] > 0 and ws["post_region_counts"][1] > 0
+    assert len(ws["post_region_fractions"]) == 2
+    assert min(ws["post_region_fractions"]) >= 0.10
+    assert ws["meets_gate"] is True

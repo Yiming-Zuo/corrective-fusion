@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import resolve_path, validate_physical_config
+from .config import effective_hf_config, resolve_path, validate_physical_config
 from .molecules import molecule_id, molecule_label
 from .queries import CandidateFeatures, QueryRunner
 from .runtime import RunError, RunStore, atomic_json, atomic_npz, random_stream
@@ -69,11 +69,20 @@ class PhysicalWorkflow:
         self.config, self.settings, self.molecule = config, config["physical"], molecule
         self.code = int(molecule[1:]) if molecule.startswith("F") else 901
         self.domain, self.flow = domain, flow
-        self.target_identity = ({"kind": "controlled_engineering_fixture", "rt_kcal_mol": config["rt_kcal_mol"],
-            "coefficients": hf.system.target_coefficients.tolist()} if hasattr(hf, "system") else
-            {"method": "wb97m-d3bj", "basis": "def2-tzvppd", "version": config["hf"]["version"],
-             "temperature_kelvin": config["temperature_kelvin"], "rt_kcal_mol": config["rt_kcal_mol"],
-             "charge": 0, "multiplicity": 1, "tight_numerical_settings": config["hf"].get("tight", False)})
+        hf_cfg = effective_hf_config(config, molecule)
+        hf_backend = hf_cfg.get("backend", "psi4")
+        if hasattr(hf, "system"):
+            self.target_identity = {"kind": "controlled_engineering_fixture", "rt_kcal_mol": config["rt_kcal_mol"],
+                                    "coefficients": hf.system.target_coefficients.tolist()}
+        else:
+            tight = bool(hf_cfg.get("tight", False))
+            self.target_identity = {"method": "wb97m-d3bj", "basis": "def2-tzvppd", "version": hf_cfg["version"],
+                                    "temperature_kelvin": config["temperature_kelvin"], "rt_kcal_mol": config["rt_kcal_mol"],
+                                    "charge": 0, "multiplicity": 1, "tight_numerical_settings": tight}
+            if hf_backend != "psi4":
+                self.target_identity.update(backend=hf_backend,
+                                            auxbasis=hf_cfg.get("auxbasis", "def2-universal-jkfit"),
+                                            grid=[175, 974] if tight else [99, 590])
         self.base = FrozenBase(flow, domain)
         self.certificate_inputs = {}
         for key in ("range_certificate", "regional_law_certificate", "reference_ranges", "runtime_certificate", "constant_contribution_certificate"):
@@ -536,7 +545,7 @@ class PhysicalWorkflow:
         finally:
             self.close()
 
-    def _reference(self):
+    def _reference(self, *, min_hf_points=None):
         from .reference_workflow import run_reference
         states, diagnostics = [], []
         for group in self._group_results:
@@ -569,4 +578,33 @@ class PhysicalWorkflow:
             self.seed, molecule_code=self.code, progress=self.progress,
             base_mass=self._group_results[0]["calibration_constants"]["certificates"]["base"],
             interior_boxes=json.loads((self.directory / "g0" / "interior_boxes.json").read_text(encoding="utf-8")),
-            diagnostics=diagnostics)
+            diagnostics=diagnostics, min_hf_points=min_hf_points)
+
+    def extend_reference(self, min_hf_points):
+        try:
+            result_path = self.directory / "result.json"
+            if not result_path.exists():
+                raise RunError("molecule_result_missing", "分子运行尚未完成，无法扩增参考样本")
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self._group_results = [
+                group for group in result.get("groups", [])
+                if isinstance(group, dict) and "decision" in group and "dictionary" in group
+            ]
+            if len(self._group_results) != self.settings["groups"]:
+                raise RunError("frozen_groups_incomplete", "冻结候选组不完整，无法扩增参考样本")
+            target_n = int(min_hf_points)
+            updated_ref = self._stage(
+                f"common-reference-{target_n}",
+                lambda: self._reference(min_hf_points=target_n),
+                ("common-reference",),
+            )
+            atomic_json(self.directory / "stages" / "common-reference.json", updated_ref)
+            result["reference"] = updated_ref
+            result["costs"] = self.store.costs.summary()
+            atomic_json(result_path, result)
+            from .cost_workflow import compile_costs
+            result["deployment_costs"] = compile_costs(self.directory, self.setup_report, self.settings)
+            atomic_json(result_path, result)
+            return result
+        finally:
+            self.close()

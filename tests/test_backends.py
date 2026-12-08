@@ -506,3 +506,62 @@ def test_batched_mace_and_aimnet2_chunking_costs_and_autograd(tmp_path, monkeypa
     bad_coords[2, 0, 0] = np.nan
     with pytest.raises(FloatingPointError):
         aim2.evaluate(bad_coords)
+
+
+def test_gpu4pyscf_backend_retries_caches_and_enforces_single_engine_lock(tmp_path):
+    from corrective_fusion.backends import GPU4PySCFConfig, GPU4PySCFEnergy, build_hf_backend
+    from corrective_fusion.backends.pyscf_gpu import gpu4pyscf_contract
+
+    domain = MolecularDomain(ammonia_record())
+    contracts = [gpu4pyscf_contract(domain.symbols, domain.reference, i) for i in range(4)]
+    assert all(c["method"] == "wb97m-d3bj" and c["basis"] == "def2-tzvppd" for c in contracts)
+    assert all(c["auxbasis"] == "def2-universal-jkfit" and c["grid"] == [99, 590] and c["nlc"] == "" for c in contracts)
+    assert contracts[0]["init_guess"] == "minao" and contracts[1]["init_guess"] == "atom"
+    assert contracts[2]["max_cycle"] == 300 and contracts[3]["soscf"] is True and contracts[3]["damp"] == 0.2
+    tight_contract = gpu4pyscf_contract(domain.symbols, domain.reference, 0, tight=True)
+    assert tight_contract["grid"] == [175, 974] and tight_contract["conv_tol"] == 1e-11
+
+    def gpu_preflight(config, ctrs, folder):
+        assert len(ctrs) == 4 and folder.is_dir()
+        return {"success": True, "pyscf_version": config.version, "gpu4pyscf_version": "1.3.0", "HF_calls": 0}
+
+    worker_calls = []
+
+    def gpu_worker(config, payload, attempt, attempt_dir):
+        worker_calls.append((attempt, attempt_dir.parent.name))
+        if attempt == 0:
+            return {"success": False, "failure_kind": "retryable_scf", "scf_started": True,
+                    "error": "SCF not converged", "cpu_seconds": 0.01}
+        return {"success": True, "energy_hartree": -56.0, "scf_started": True,
+                "cpu_seconds": 0.02, "compute_seconds": 0.02}
+
+    hf_dir = tmp_path / "hf"
+    cfg = GPU4PySCFConfig(sys.executable, workers=2, threads=1)
+    backend = GPU4PySCFEnergy(domain, cfg, hf_dir, preflight_backend=gpu_preflight, worker_backend=gpu_worker)
+    second_geom = domain.reference.copy()
+    second_geom[0, 2] = 0.0
+    geoms = np.stack([domain.reference, second_geom], axis=0)
+    energies, report = backend.evaluate_with_cost(geoms, ["ref-0001", "ref-0002"])
+    assert energies.shape == (2,) and np.all(energies < -30000)
+    assert report["hf_calls"] == 4 and report["executed_calls"] == 4
+    assert all(q["retries"] == 1 for q in report["queries"])
+    assert len(worker_calls) == 4
+
+    cached_e, cached_report = backend.evaluate_with_cost(geoms, ["ref-0001", "ref-0002"])
+    assert np.array_equal(cached_e, energies)
+    assert cached_report["executed_calls"] == 0 and len(worker_calls) == 4
+
+    altered = domain.reference.copy()
+    altered[1, 0] += 0.01
+    with pytest.raises(ValueError, match="恢复输入改变"):
+        backend.evaluate_with_cost(altered[None], ["ref-0001"])
+
+    # Same-directory dispatch works for matching backend/grid, and blocks cross-engine or cross-grid mixing
+    dispatched = build_hf_backend(domain, {"backend": "gpu4pyscf", "python": sys.executable, "workers": 2, "threads": 1},
+                                  hf_dir, preflight_backend=gpu_preflight, worker_backend=gpu_worker)
+    assert isinstance(dispatched, GPU4PySCFEnergy)
+    with pytest.raises(ValueError, match="禁止混用"):
+        Psi4Energy(domain, Psi4Config(sys.executable, workers=1), hf_dir, preflight_backend=injected_preflight)
+    with pytest.raises(ValueError, match="禁止混用"):
+        GPU4PySCFEnergy(domain, GPU4PySCFConfig(sys.executable, workers=1, tight=True), hf_dir,
+                        preflight_backend=gpu_preflight, worker_backend=gpu_worker)

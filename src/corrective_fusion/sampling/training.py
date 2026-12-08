@@ -375,7 +375,8 @@ def warmstart_flow_on_domain(
     jitter_dihedral=0.05,
     max_seeds_per_region=1,
     seed=None,
-    target_legal_rate=0.45,
+    target_legal_rate=0.50,
+    min_region_rate=0.10,
     probe_samples=1024,
 ):
     """Deterministic dual-region MLE warm-start inside the frozen domain box.
@@ -490,6 +491,9 @@ def warmstart_flow_on_domain(
     flow.train()
     total_steps = 0
     final_nll = float("nan")
+    post_legal, post_regions = pre_legal, pre_regions
+    post_region_fractions = [c / max(int(probe_samples), 1) for c in post_regions]
+    meets_gate = False
     try:
         max_rounds = 2
         for _round in range(max_rounds):
@@ -506,7 +510,15 @@ def warmstart_flow_on_domain(
                 total_steps += 1
                 final_nll = float(loss.detach())
             post_legal, post_regions = _probe()
-            if post_legal >= float(target_legal_rate):
+            post_region_fractions = [c / max(int(probe_samples), 1) for c in post_regions]
+            meets_gate = (
+                post_legal >= float(target_legal_rate)
+                and (
+                    not (len(idx_c) and len(idx_o))
+                    or min(post_region_fractions) >= float(min_region_rate)
+                )
+            )
+            if meets_gate:
                 break
     finally:
         if not was_training:
@@ -524,6 +536,8 @@ def warmstart_flow_on_domain(
         "pre_region_counts": pre_regions,
         "post_legal_fraction": post_legal,
         "post_region_counts": post_regions,
+        "post_region_fractions": post_region_fractions,
+        "meets_gate": bool(meets_gate),
         "final_nll": final_nll,
         "wall_seconds": time.perf_counter() - started,
     }

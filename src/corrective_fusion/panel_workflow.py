@@ -747,3 +747,44 @@ def evaluate_panel(results: dict, config: dict, certificates=None):
                        "error_allocation": {"constants": 1/360, "reference": 1/360, "final_AND_gates": 1/360,
                                              "physical_primary_family": 1/120},
                        "interpretation": "正式pass来自联合辅助集合和全路径证书；未通过上界不等于已证无收益，refuted仅由相应反向界给出"})
+
+
+def reference_extension_candidates(results, inference, config):
+    settings = config.get("physical", {})
+    raw_prefixes = settings.get("reference_hf_prefixes")
+    prefixes = [int(x) for x in raw_prefixes] if raw_prefixes is not None else [int(settings.get("reference_hf", 512))]
+    if len(prefixes) <= 1:
+        return {}
+    gates = inference.get("gates", {})
+    ref_dependent_undecided = (
+        gates.get("risk_ratio", {}).get("status") == "undecided"
+        or gates.get("mse512_ratio", {}).get("status") == "undecided"
+        or any(gates.get("population_mse_star", {}).get(m, {}).get("status") == "undecided" for m in METHODS)
+        or any(gates.get("free_energy_bias_star", {}).get(m, {}).get("status") == "undecided" for m in METHODS)
+        or (gates.get("equal_precision_cost", {}).get("status") == "undecided"
+            and not inference.get("precision_confirmed"))
+    )
+    if not ref_dependent_undecided:
+        return {}
+    candidates = {}
+    molecules = tuple(item["id"] if isinstance(item, dict) else item for item in config.get("molecules", []))
+    for molecule in molecules:
+        ref = (results.get(molecule) or {}).get("reference")
+        if not isinstance(ref, dict):
+            continue
+        if ref.get("main_control_failure") is not None:
+            continue
+        if ref.get("precision", {}).get("status") == "incompatible":
+            continue
+        issues = ref.get("issues", [])
+        if any(issue == "missing_reference_range_certificate"
+               or issue.startswith("reference_range_identity_mismatch")
+               or issue in ("reference_target_identity_missing", "unallocated_reference_range_coverage_error")
+               for issue in issues):
+            continue
+        current = int(ref.get("n_hf") or 0)
+        if current < prefixes[-1]:
+            next_prefix = next((p for p in prefixes if p > current), None)
+            if next_prefix is not None:
+                candidates[molecule] = next_prefix
+    return candidates

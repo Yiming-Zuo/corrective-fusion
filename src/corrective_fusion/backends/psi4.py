@@ -32,6 +32,29 @@ def _write(path, value):
     os.replace(temporary, path)
 
 
+def ensure_single_dft_engine(output_dir, *, backend, tight):
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "backend_identity.json"
+    identity = {
+        "backend": str(backend),
+        "method": "wb97m-d3bj",
+        "basis": "def2-tzvppd",
+        "grid": [175, 974] if tight else [99, 590],
+        "tight": bool(tight),
+    }
+    if path.exists():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        if previous != identity:
+            raise ValueError(
+                f"同一分子运行目录禁止混用不同 DFT 引擎或积分网格：已有 {previous.get('backend')} 网格 {previous.get('grid')}，"
+                f"当前请求 {identity['backend']} 网格 {identity['grid']}"
+            )
+    else:
+        _write(path, identity)
+    return identity
+
+
 @dataclass(frozen=True)
 class Psi4Config:
     python: str
@@ -41,6 +64,11 @@ class Psi4Config:
     timeout_seconds: float = 7200.
     version: str = "1.10.2"
     tight: bool = False
+
+    @classmethod
+    def from_dict(cls, mapping):
+        allowed = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in dict(mapping).items() if k in allowed})
 
 
 def qcschema_input(symbols, xyz, attempt=0, tight=False):
@@ -110,11 +138,12 @@ def _command(python, mode, input_path, output_path, config):
 class Psi4Energy:
     def __init__(self, domain, config, output_dir, *, preflight_backend=None):
         self.domain = domain
-        self.config = config if isinstance(config, Psi4Config) else Psi4Config(**config)
+        self.config = config if isinstance(config, Psi4Config) else Psi4Config.from_dict(config)
         if min(self.config.workers, self.config.threads, self.config.memory_gib, self.config.timeout_seconds) <= 0:
             raise ValueError("DFT 并发、线程、内存和超时必须为正")
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.backend_identity = ensure_single_dft_engine(self.output_dir, backend="psi4", tight=self.config.tight)
         self.last_report, self.events, self._serial = None, [], 0
         self._fatal = threading.Event()
         self._preflight_backend = preflight_backend
